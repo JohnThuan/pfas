@@ -1,0 +1,298 @@
+"""Deterministic cleanup of the LLM's verbatim output into the lab template.
+
+Everything here is plain Python on purpose: the LLM only *reads*, code does
+all conversions, so a reviewer can check the rules in one file.
+"""
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from datetime import datetime
+
+from .schema import METHOD_UNKNOWN, METHOD_UNNAMED, SAMPLE_TYPES, LabSchema
+
+# ---------- values ----------
+# Lab convention (from the hand-extracted sheets): keep censored values as
+# text ("ND", "<LOQ", "<0.05"); numbers as numbers.
+_ND = re.compile(r"^(nd|n\.d\.?|not detected|bdl|<\s*(lod|loq|mdl|mql|mrl|dl|ql))$", re.I)
+_LT = re.compile(r"^<\s*(\d+(?:\.\d+)?)$")
+_NUM = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE]-?\d+)?$")
+
+# conversion factor to ng/L (water) or ng/g (solids)
+_UNIT = {
+    "ng/l": ("ng/L", 1.0), "ngl-1": ("ng/L", 1.0), "ng l-1": ("ng/L", 1.0),
+    "pg/l": ("ng/L", 1e-3), "pgl-1": ("ng/L", 1e-3), "pg l-1": ("ng/L", 1e-3),
+    "ug/l": ("ng/L", 1e3), "µg/l": ("ng/L", 1e3), "μg/l": ("ng/L", 1e3),
+    "ng/ml": ("ng/L", 1e3), "ppt": ("ng/L", 1.0),
+    "ng/g": ("ng/g", 1.0), "ng/g dw": ("ng/g", 1.0), "ng/g ww": ("ng/g", 1.0),
+    "ng g-1": ("ng/g", 1.0), "ng g-1 dw": ("ng/g", 1.0), "pg/g": ("ng/g", 1e-3),
+    "ng/kg": ("ng/g", 1e-3), "ug/kg": ("ng/g", 1.0), "µg/kg": ("ng/g", 1.0),
+}
+
+
+def norm_unit(u: str | None) -> tuple[str | None, float | None]:
+    if not u:
+        return None, None
+    k = u.strip().lower().replace("⁻¹", "-1").replace("−", "-")
+    k = re.sub(r"\s+", " ", k)
+    if k in _UNIT:
+        return _UNIT[k]
+    k2 = k.replace(" ", "")
+    for key, val in _UNIT.items():
+        if key.replace(" ", "") == k2:
+            return val
+    return None, None
+
+
+def norm_value(raw: str, factor: float) -> tuple[object, str | None]:
+    """Return (value for the CSV, problem or None)."""
+    v = str(raw).strip().replace(",", "").replace("−", "-")
+    if v in ("", "-", "—", "–", "/", "NA", "n.a.", "N/A"):
+        return None, None
+    if _ND.match(v):
+        return ("ND" if v.lower().startswith(("nd", "n.d", "not", "bdl")) else v.replace(" ", "")), None
+    m = _LT.match(v)
+    if m:
+        return f"<{_fmt(float(m.group(1)) * factor)}", None
+    if _NUM.match(v):
+        return _fmt_num(float(v) * factor), None
+    return None, f"unparseable value '{raw}'"
+
+
+def _fmt(x: float) -> str:
+    return f"{x:.6g}"
+
+
+def _fmt_num(x: float):
+    r = float(f"{x:.6g}")
+    return int(r) if r.is_integer() and abs(r) < 1e15 else r
+
+
+# ---------- coordinates ----------
+_DMS = re.compile(
+    r"(?P<hem1>[NSEW])?\s*(?P<d>-?\d{1,3}(?:\.\d+)?)\s*[°º]?\s*"
+    r"(?:(?P<m>\d{1,2}(?:\.\d+)?)\s*['′’´]\s*)?"
+    r"(?:(?P<s>\d{1,2}(?:\.\d+)?)\s*(?:\"|″|''|’’|¨|”)\s*)?(?P<hem2>[NSEW])?", re.I)
+
+
+def parse_coord(raw: str | None, axis: str) -> tuple[float | None, str | None]:
+    if raw is None or str(raw).strip() == "":
+        return None, None
+    s = str(raw).strip().replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-")
+    m = _DMS.fullmatch(s)
+    if not m:
+        return None, f"unparseable {axis} '{raw}'"
+    d = float(m.group("d"))
+    mins = float(m.group("m") or 0)
+    secs = float(m.group("s") or 0)
+    val = abs(d) + mins / 60 + secs / 3600
+    hem = (m.group("hem1") or m.group("hem2") or "").upper()
+    if d < 0 or hem in ("S", "W"):
+        val = -val
+    lim = 90 if axis == "lat" else 180
+    if abs(val) > lim:
+        return None, f"{axis} out of range '{raw}'"
+    return round(val, 6), None
+
+
+# ---------- dates ----------
+_MONTHS = {m: i for i, m in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+
+
+def parse_date(raw: str | None) -> dict:
+    """-> {'year','month','date'} with date as M/D/YYYY when a full date exists."""
+    out = {"year": None, "month": None, "date": None, "time": None}
+    if not raw:
+        return out
+    s = str(raw).strip()
+    tm = re.search(r"\b(\d{1,2}:\d{2})\b", s)
+    out["time"] = tm.group(1) if tm else None
+    m = re.fullmatch(r"((?:19|20)\d{2})[./-](\d{1,2})[./-](\d{1,2})(?:\s+\d{1,2}:\d{2})?", s)
+    if m:
+        y, mo, d = map(int, m.groups())
+        return {"year": y, "month": mo, "date": f"{mo}/{d}/{y}", "time": out["time"]}
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d %B %Y", "%B %d, %Y", "%d %b %Y", "%b %d, %Y", "%Y/%m/%d"):
+        try:
+            dt = datetime.strptime(s, fmt)
+            return {"year": dt.year, "month": dt.month, "date": f"{dt.month}/{dt.day}/{dt.year}", "time": out["time"]}
+        except ValueError:
+            pass
+    y = re.findall(r"\b(19|20)\d{2}\b", s)
+    years = re.findall(r"\b(?:19|20)\d{2}\b", s)
+    if years:
+        out["year"] = int(years[0]) if len(set(years)) == 1 else None
+    mon = [v for k, v in _MONTHS.items() if re.search(rf"\b{k}", s, re.I)]
+    if len(mon) == 1:
+        out["month"] = mon[0]
+    return out
+
+
+def norm_sample_type(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    for t in SAMPLE_TYPES:
+        if raw.strip().lower() == t.lower():
+            return t
+    r = raw.lower()
+    if any(w in r for w in ("sediment", "soil")):
+        return "Sediment or Soil"
+    if any(w in r for w in ("sea", "marine", "ocean", "coastal")):
+        return "Ocean_Marine_or_Sea"
+    if any(w in r for w in ("fish", "biota", "tissue")):
+        return "Fish Tissue"
+    if "leachate" in r:
+        return "Landfill Leachate"
+    if "snow" in r:
+        return "Snow"
+    if "rain" in r or "precipitation" in r:
+        return "Rain Water"
+    if "ground" in r or "well" in r:
+        return "Ground Water"
+    if "drinking" in r or "tap" in r:
+        return "Tap Water"
+    if "effluent" in r or "wastewater" in r or "waste water" in r or "wwtp" in r:
+        return "Waste Water (Unsepecified)"
+    if any(w in r for w in ("river", "lake", "stream", "surface", "reservoir", "estuar", "creek")):
+        return "Surface Water"
+    return "Other"
+
+
+def norm_method(raw: str | None) -> str:
+    """Map a paper's method text onto the lab's vocabulary:
+    'EPA 1633' / 'EPA 537.1' / 'EPA 533' / 'EPA 8327' when an EPA method is named,
+    'Unnamed_SPE_LCMS_MS' for in-house SPE + LC-MS/MS, else 'Undisclosed'."""
+    if not raw or not str(raw).strip():
+        return METHOD_UNKNOWN
+    s = str(raw)
+    m = re.search(r"EPA\s*(?:Method\s*)?(\d{3,4}(?:\.\d)?)", s, re.I)
+    if m:
+        return f"EPA {m.group(1)}"
+    if re.search(r"LC|MS|SPE|chromatograph|spectromet", s, re.I):
+        return METHOD_UNNAMED
+    return METHOD_UNKNOWN
+
+
+def _skey(name: str) -> str:
+    return re.sub(r"[\s_\-()\[\]]+", "", str(name)).upper()
+
+
+# ---------- main ----------
+def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
+    """Join sites + measurements into template rows.
+
+    Returns dict(rows=[...], provenance=[...], issues=[...]).
+    """
+    issues: list[dict] = []
+    paper = extraction.get("paper", {})
+    period = parse_date(paper.get("sampling_period_text"))
+
+    sites: dict[tuple, dict] = {}
+    by_name: dict[str, list[dict]] = defaultdict(list)
+    for s in extraction.get("sites", []):
+        lat, e1 = parse_coord(s.get("latitude"), "lat")
+        lon, e2 = parse_coord(s.get("longitude"), "lon")
+        for e in (e1, e2):
+            if e:
+                issues.append({"level": "warn", "sample": s["sample_name"], "issue": e, "source": s.get("source")})
+        if lat is None or lon is None:
+            issues.append({"level": "warn", "sample": s["sample_name"], "issue": "site has no coordinates",
+                           "source": s.get("source")})
+        d = parse_date(s.get("sample_date")) if s.get("sample_date") else period
+        rec = dict(name=s["sample_name"], type=norm_sample_type(s.get("sample_type")), lat=lat, lon=lon,
+                   year=d["year"] or period["year"], month=d["month"], date=d["date"], time=d.get("time"),
+                   depth=s.get("sampling_depth_m"), source=s.get("source"))
+        sites[(_skey(s["sample_name"]), rec["type"])] = rec
+        by_name[_skey(s["sample_name"])].append(rec)
+
+    rows: dict[tuple, dict] = {}
+    prov: list[dict] = []
+    unknown_compounds: set[str] = set()
+    for m in extraction.get("measurements", []):
+        comp = schema.canonical_compound(m["compound"])
+        if comp is None:
+            unknown_compounds.add(m["compound"])
+            continue
+        unit, factor = norm_unit(m.get("unit"))
+        if unit is None:
+            issues.append({"level": "error", "sample": m["sample_name"],
+                           "issue": f"unknown unit '{m.get('unit')}' for {m['compound']}", "source": m.get("source")})
+            continue
+        val, err = norm_value(m["value"], factor)
+        if err:
+            issues.append({"level": "error", "sample": m["sample_name"], "issue": err, "source": m.get("source")})
+            continue
+        if val is None:
+            continue
+        mtype = norm_sample_type(m.get("sample_type"))
+        k = _skey(m["sample_name"])
+        site = sites.get((k, mtype))
+        if site is None:
+            cands = by_name.get(k, [])
+            site = cands[0] if len(cands) == 1 or (cands and mtype is None) else None
+        if site is None:
+            issues.append({"level": "warn", "sample": m["sample_name"],
+                           "issue": "measurement has no matching site (no coords)", "source": m.get("source")})
+            site = dict(name=m["sample_name"], type=mtype, lat=None, lon=None, year=period["year"],
+                        month=period["month"], date=None, depth=None, source=None)
+        stype = mtype or site["type"]
+        rk = (site["name"], stype)
+        row = rows.setdefault(rk, {
+            "Article (Author et al YYYY)": article,
+            "Sample Name": site["name"], "Sample Type": stype,
+            "Latitude": site["lat"], "Longitude": site["lon"],
+            "Sampling Year": site["year"], "Sampling Month": site["month"],
+            "Sample Date (MM/DD/YYY)": site["date"], "Sample Time": site.get("time"),
+            "Analysis Method": norm_method(paper.get("analysis_method")),
+            "Sampling Depth (m)": site["depth"], "Units": unit,
+        })
+        if comp in row and row[comp] not in (None, val):
+            issues.append({"level": "warn", "sample": site["name"],
+                           "issue": f"duplicate {comp}: kept {row[comp]!r}, saw {val!r}", "source": m.get("source")})
+            continue
+        row[comp] = val
+        if isinstance(val, (int, float)) and unit == "ng/L" and val > 50_000:
+            issues.append({"level": "warn", "sample": site["name"],
+                           "issue": f"{comp}={val} ng/L is extremely high; check units", "source": m.get("source")})
+        prov.append({"Sample Name": site["name"], "Sample Type": stype, "Compound": comp,
+                     "Value": val, "Raw compound": m["compound"], "Raw value": m["value"],
+                     "Raw unit": m.get("unit"), "Source": m.get("source")})
+
+    for c in sorted(unknown_compounds):
+        issues.append({"level": "info", "sample": "*",
+                       "issue": f"compound '{c}' is not in the lab's 56-compound list; skipped", "source": None})
+    for f in extraction.get("flags", []):
+        issues.append({"level": "review", "sample": "*", "issue": f, "source": "model flag"})
+
+    out_rows = []
+    for row in rows.values():
+        out_rows.append({col: row.get(col) for col in schema.columns})
+    has_values = {_skey(r["Sample Name"]) for r in out_rows}
+    site_list = [{"Sample Name": r["name"], "Sample Type": r["type"], "Latitude": r["lat"], "Longitude": r["lon"],
+                  "Sampling Year": r["year"], "Sampling Month": r["month"], "Sample Date (MM/DD/YYY)": r["date"],
+                  "Sample Time": r.get("time"), "Has PFAS values": _skey(r["name"]) in has_values, "Source": r["source"]}
+                 for r in sites.values()]
+    # paper-specific detection limits -> the lab's "LODs" tab (compound, LOD, LOQ)
+    lods: dict[str, dict] = {}
+    for l in extraction.get("lods", []) or []:
+        comp = schema.canonical_compound(l.get("compound", ""))
+        if comp is None:
+            continue
+        unit, factor = norm_unit(l.get("unit"))
+        rec = lods.setdefault(comp, {"Compound": comp, "LOD_Limit of Detection": None,
+                                     "LOQ_Limit of Quantification": None, "Units": unit,
+                                     "Sample Type": norm_sample_type(l.get("sample_type")), "Source": l.get("source")})
+        for key, col in (("lod", "LOD_Limit of Detection"), ("loq", "LOQ_Limit of Quantification")):
+            if l.get(key) not in (None, "") and factor is not None:
+                v, err = norm_value(str(l[key]), factor)
+                if not err and v is not None:
+                    rec[col] = v
+    lod_rows = [lods[c] for c in schema.compounds if c in lods]
+
+    overview = {
+        "analysis_method": norm_method(paper.get("analysis_method")),
+        "country": paper.get("country"), "state": paper.get("state_or_region"),
+        "sample_years": paper.get("sampling_period_text"),
+    }
+    return {"rows": out_rows, "provenance": prov, "issues": issues, "sites": site_list,
+            "lods": lod_rows, "overview": overview}

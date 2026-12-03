@@ -1,0 +1,7 @@
+anthropic>=0.40
+openpyxl
+pdfplumber
+python-docx
+requests
+pyyaml
+pytest
