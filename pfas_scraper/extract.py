@@ -188,8 +188,8 @@ TOOL = {
 }
 
 
-SHEET_PREVIEW_ROWS = 40
-SHEET_TAIL_ROWS = 12   # footnotes ("ND = 0", units) usually sit under the data
+SHEET_PREVIEW_ROWS = 20
+SHEET_TAIL_ROWS = 8   # footnotes ("ND = 0", units) usually sit under the data
 
 
 def _preview(text: str) -> str:

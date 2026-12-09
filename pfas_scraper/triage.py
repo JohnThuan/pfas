@@ -27,6 +27,10 @@ SITE_WORDS = re.compile(r"\b(site|station|sampling point|latitude|longitude|GPS|
 ND_WORDS = re.compile(r"\b(ND|n\.d\.|<LOD|<LOQ|<MQL|<MDL|BDL)\b")
 
 
+# previews of spreadsheet chunks (header + first and last rows); ~100k tokens at most
+SHEET_BUDGET_CHARS = 400_000
+
+
 @dataclass
 class TriageResult:
     keep: list[Chunk]
@@ -60,6 +64,7 @@ def triage(paper: Paper, schema: LabSchema, budget_chars: int = 120_000,
         return len(_preview(c.text))
 
     log, keep, used = [], [], 0
+    sheet_used = 0   # spreadsheets have their own budget (SHEET_BUDGET_CHARS)
     scored = [(c, _score(c, compound_re)) for c in paper.chunks]
 
     # 1) methods/abstract: first pages of the main paper, always kept
@@ -73,6 +78,12 @@ def triage(paper: Paper, schema: LabSchema, budget_chars: int = 120_000,
     for c, s in rest:
         if s["score"] < 15:
             s["decision"] = "drop: low score"
+        elif c.text.startswith("[sheet: "):
+            if sheet_used + cost(c) > SHEET_BUDGET_CHARS:
+                s["decision"] = "drop: over sheet budget"
+            else:
+                keep.append(c); sheet_used += cost(c)
+                s["decision"] = "keep: sheet"
         elif used + cost(c) > budget_chars:
             s["decision"] = "drop: over budget"
         else:

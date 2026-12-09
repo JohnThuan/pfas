@@ -312,7 +312,7 @@ def _skey(name: str) -> str:
 
 
 # the model admitting it skipped cells: a detected-only subset biases any model trained on it
-_OMITTED = re.compile(r"\b(for brevity|truncated|remaining (rows|samples|values) (were|are) not|"
+_OMITTED = re.compile(r"\b(for brevity|(output|response|extraction) (was )?truncated|remaining (rows|samples|values) (were|are) not|"
                       r"(values|cells|rows|samples|concentrations|non-?detects)\b[^.;]{0,40}\b(omitted|not (all )?"
                       r"(transcribed|recorded|extracted))|(omitted|did not (transcribe|record|extract))\b[^.;]{0,40}"
                       r"\b(values|cells|rows|samples|concentrations|non-?detects))\b", re.I)
