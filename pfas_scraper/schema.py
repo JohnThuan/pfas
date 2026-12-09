@@ -24,9 +24,11 @@ TRAILING_COLS = ["pH", "TOC (mg/L)", "DOC (mg/L)", "Suspended Sediment"]
 
 # Sample-type vocabulary seen across the lab's hand-extracted sheets.
 # Spelled exactly as in the lab's hand-extracted sheets (including their
-# "Unsepecified" typo) so scraped rows group with existing rows.
+# "Unsepecified" typo) so scraped rows group with existing rows. Protocol section 5 splits
+# wastewater into Effluent and Influent; "(Unsepecified)" is kept only when the paper does not say which.
 SAMPLE_TYPES = [
-    "Surface Water", "Ground Water", "Tap Water", "Waste Water (Unsepecified)",
+    "Surface Water", "Ground Water", "Tap Water", "Waste Water Effluent", "Waste Water Influent",
+    "Waste Water (Unsepecified)",
     "Ocean_Marine_or_Sea", "Sediment or Soil", "Rain Water", "Snow",
     "Landfill Leachate", "Fish Tissue", "Other",
 ]
@@ -42,22 +44,39 @@ _LIST_TO_TEMPLATE = {"HFPO_DA": "GenX", "4:2FTS": "4:2 FTS", "6:2FTS": "6:2 FTS"
 
 # Common spellings the sheet doesn't list but papers use constantly.
 _EXTRA_ALIASES = {
-    "PFOS": ["L-PFOS", "linear PFOS", "PFOS (total)"],
-    "PFUnDA": ["PFUA", "PFUdA", "PFUnA"],
+    # Protocol section 2. Linear-only PFOS ("L-PFOS") is NOT an alias: linear alone is never the total.
+    "PFOS": ["PFOS (total)", "total PFOS"],
+    "PFUnDA": ["PFUA", "PFUdA", "PFUnA", "PFUdDA"],
     "PFDoA": ["PFDoDA"],
+    "PFDoS": ["PFDoDS"],
     "PFTrDA": ["PFTriDA", "PFTrA"],
     "PFTeDA": ["PFTDA", "PFTeA"],
     "PFHxDA": ["PFHxDA"],
     "PFODA": ["PFOcDA"],
     "GenX": ["HFPO-DA", "HFPO_DA", "HFPODA"],
+    "PFMOPrA": ["PFMPA"],
+    "PFMOBA": ["PFMBA"],
     "ADONA": ["NaDONA", "DONA"],
-    "9-Cl-PF3ONS": ["6:2 Cl-PFESA", "6:2 Cl-PFAES"],
-    "11-Cl-PF3OUdS": ["8:2 Cl-PFESA", "8:2 Cl-PFAES"],
+    "9-Cl-PF3ONS": ["6:2 Cl-PFESA", "6:2 Cl-PFAES", "F-53B (major)", "F-53B major", "6:2 F53B", "6:2 F-53B", "9Cl-PF3ONS"],
+    "11-Cl-PF3OUdS": ["8:2 Cl-PFESA", "8:2 Cl-PFAES", "F-53B (minor)", "F-53B minor", "8:2 F53B", "8:2 F-53B",
+                      "11Cl-PF3OUdS"],
     "NMeFOSAA": ["N-MeFOSAA", "MeFOSAA"],
     "NEtFOSAA": ["N-EtFOSAA", "EtFOSAA"],
+    "NMeFOSA": ["N-MeFOSA", "MeFOSA"],
+    "N-EtFOSA": ["NEtFOSA", "EtFOSA"],
+    "N-MeFOSE": ["NMeFOSE", "MeFOSE"],
+    "N-EtFOSE": ["NEtFOSE", "EtFOSE"],
     "PFOSA": ["FOSA"],
     "PFECHS": ["PFEtCHxS"],
+    "4:2 FTS": ["4:2 FTSA", "4:2FTS", "4:2FTSA"],
+    "6:2 FTS": ["6:2 FTSA", "6:2FTS", "6:2FTSA"],
+    "8:2 FTS": ["8:2 FTSA", "8:2FTS", "8:2FTSA"],
+    "10:2 FTS": ["10:2 FTSA", "10:2FTS", "10:2FTSA"],
 }
+
+
+# "L-PFOS", "br-PFOA", "lin-PFHxS", "PFOS (linear)", "branched PFOS". N-MeFOSAA etc. are not isomers.
+_ISOMER = re.compile(r"^\s*(?:l|lin|br)[-_ ]|\b(?:linear|branched|isomers?)\b|\(\s*(?:l|br|lin)\s*\)", re.I)
 
 
 def _key(name: str) -> str:
@@ -77,6 +96,8 @@ class LabSchema:
 
     def canonical_compound(self, raw: str) -> str | None:
         if not raw:
+            return None
+        if _ISOMER.search(raw):   # protocol section 2: an isomer is never the total; kept as its own column
             return None
         k = _key(raw)
         if k in self.alias_index:

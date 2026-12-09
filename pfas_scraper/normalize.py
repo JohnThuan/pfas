@@ -15,7 +15,8 @@ from .schema import METHOD_UNKNOWN, METHOD_UNNAMED, SAMPLE_TYPES, LabSchema
 # Lab convention (from the hand-extracted sheets): keep censored values as
 # text ("ND", "<LOQ", "<0.05"); numbers as numbers.
 _ND = re.compile(r"^(nd|n\.d\.?|not detected|bdl|<\s*(lod|loq|mdl|mql|mrl|dl|ql))$", re.I)
-_LT = re.compile(r"^<\s*(\d+(?:\.\d+)?)$")
+_LT = re.compile(r"^[<≤]\s*(\d+(?:\.\d+)?)$")
+_GT = re.compile(r"^[>≥]\s*(\d+(?:\.\d+)?)$")
 _NUM = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE]-?\d+)?$")
 
 # conversion factor to ng/L (water) or ng/g (solids)
@@ -24,24 +25,40 @@ _UNIT = {
     "pg/l": ("ng/L", 1e-3), "pgl-1": ("ng/L", 1e-3), "pg l-1": ("ng/L", 1e-3),
     "ug/l": ("ng/L", 1e3), "µg/l": ("ng/L", 1e3), "μg/l": ("ng/L", 1e3),
     "ng/ml": ("ng/L", 1e3), "ppt": ("ng/L", 1.0),
-    "ng/g": ("ng/g", 1.0), "ng/g dw": ("ng/g", 1.0), "ng/g ww": ("ng/g", 1.0),
-    "ng g-1": ("ng/g", 1.0), "ng g-1 dw": ("ng/g", 1.0), "pg/g": ("ng/g", 1e-3),
+    "ng/g": ("ng/g", 1.0), "ng g-1": ("ng/g", 1.0), "pg/g": ("ng/g", 1e-3), "pg g-1": ("ng/g", 1e-3),
     "ng/kg": ("ng/g", 1e-3), "ug/kg": ("ng/g", 1.0), "µg/kg": ("ng/g", 1.0),
 }
 
 
+_BASIS = re.compile(r"[\s,(]*\b(dw|d\.w\.|dry\s*weight|dry\s*wt|ww|w\.w\.|wet\s*weight|wet\s*wt|fw|fresh\s*weight)\b\.?\)?", re.I)
+
+
 def norm_unit(u: str | None) -> tuple[str | None, float | None]:
+    """-> (template unit, factor to it). Solids keep their basis (protocol section 4):
+    'ng/g dw', 'ng/g ww', or plain 'ng/g' when the paper gives none."""
     if not u:
         return None, None
     k = u.strip().lower().replace("⁻¹", "-1").replace("−", "-")
-    k = re.sub(r"\s+", " ", k)
-    if k in _UNIT:
-        return _UNIT[k]
-    k2 = k.replace(" ", "")
-    for key, val in _UNIT.items():
-        if key.replace(" ", "") == k2:
-            return val
-    return None, None
+    basis = None
+    b = _BASIS.search(k)
+    if b:
+        basis = "dw" if b.group(1).startswith("d") else "ww"
+        k = _BASIS.sub("", k)
+    k = re.sub(r"\s+", " ", k).strip()
+    hit = _UNIT.get(k)
+    if hit is None:
+        k2 = k.replace(" ", "")
+        hit = next((val for key, val in _UNIT.items() if key.replace(" ", "") == k2), None)
+    if hit is None:
+        return None, None
+    unit, factor = hit
+    if unit == "ng/g" and basis:
+        unit = f"ng/g {basis}"
+    return unit, factor
+
+
+def is_solid_unit(unit: str | None) -> bool:
+    return bool(unit) and str(unit).startswith("ng/g")
 
 
 def _decimal_comma(v: str) -> tuple[str, str | None]:
@@ -72,9 +89,13 @@ def norm_value(raw: str, factor: float) -> tuple[object, str | None]:
         return ("ND" if v.lower().startswith(("nd", "n.d", "not", "bdl")) else v.replace(" ", "")), None
     m = _LT.match(v)
     if m:
-        return f"<{_fmt(float(m.group(1)) * factor)}", None
+        return f"<{m.group(1) if factor == 1 else _fmt(float(m.group(1)) * factor)}", None
+    m = _GT.match(v)
+    if m:
+        return f">{m.group(1) if factor == 1 else _fmt(float(m.group(1)) * factor)}", None
     if _NUM.match(v):
-        return _fmt_num(float(v) * factor), None
+        # protocol section 3: keep the printed decimals ("0.380" stays "0.380") when no conversion is needed
+        return (v if factor == 1 and "e" not in v.lower() else _fmt_num(float(v) * factor)), None
     return None, f"unparseable value '{raw}'"
 
 
@@ -91,9 +112,9 @@ def nd_to_limit(marker: str, lod_rec: dict | None, unit: str | None) -> tuple[st
     """'ND' -> '<0.3' using the paper's limit table (same unit only). Returns (value, note).
     The marker is kept, with a note, when the paper prints no usable limit for that compound."""
     if lod_rec is None:
-        return marker, "no limit printed for this compound"
+        return "ND", "no limit printed for this compound and matrix"
     if lod_rec.get("Units") != unit:
-        return marker, f"limit is in {lod_rec.get('Units')} but the sample is in {unit}"
+        return "ND", f"limit is in {lod_rec.get('Units')} but the sample is in {unit}"
     lod, loq = lod_rec.get("LOD_Limit of Detection"), lod_rec.get("LOQ_Limit of Quantification")
     want_loq = bool(_LOQ_MARK.search(marker))
     for i, lim in enumerate((loq, lod) if want_loq else (lod, loq)):
@@ -103,7 +124,7 @@ def nd_to_limit(marker: str, lod_rec: dict | None, unit: str | None) -> tuple[st
             continue
         note = None if i == 0 else f"written with the {'LOD' if want_loq else 'LOQ'} (no {'LOQ' if want_loq else 'LOD'} printed)"
         return f"<{_fmt(lim)}", note
-    return marker, "limit table has no value for this compound"
+    return "ND", "limit table has no value for this compound"
 
 
 def _fmt_num(x: float):
@@ -122,6 +143,10 @@ def parse_coord(raw: str | None, axis: str) -> tuple[float | None, str | None]:
     if raw is None or str(raw).strip() == "":
         return None, None
     s = str(raw).strip().replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-")
+    if re.fullmatch(r"-?\d{1,3}\.\d+|-?\d{1,3}", s):
+        val = float(s)
+        lim = 90 if axis == "lat" else 180
+        return (val, None) if abs(val) <= lim else (None, f"{axis} out of range '{raw}'")
     m = _DMS.fullmatch(s)
     if not m:
         return None, f"unparseable {axis} '{raw}'"
@@ -155,6 +180,19 @@ def parse_date(raw: str | None) -> dict:
     if m:
         y, mo, d = map(int, m.groups())
         return {"year": y, "month": mo, "date": f"{mo}/{d}/{y}", "time": out["time"]}
+    # a/b/YYYY: protocol section 8 says check MM/DD vs DD/MM. A part above 12 settles it; otherwise
+    # MM/DD is assumed and the row is flagged so the reader checks it against the text.
+    m = re.fullmatch(r"(\d{1,2})[./](\d{1,2})[./]((?:19|20)\d{2})(?:\s+\d{1,2}:\d{2})?", s)
+    if m:
+        a, b, y = map(int, m.groups())
+        if a > 12 and b <= 12:
+            a, b, note = b, a, f"date '{s}' read as DD/MM/YYYY (first part > 12)"
+        elif a <= 12 and b <= 12 and a != b:
+            note = f"date '{s}' read as MM/DD/YYYY; could be DD/MM, check the text"
+        else:
+            note = None
+        if a <= 12 and b <= 31:
+            return {"year": y, "month": a, "date": f"{a}/{b}/{y}", "time": out["time"], "note": note}
     for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d %B %Y", "%B %d, %Y", "%d %b %Y", "%b %d, %Y", "%Y/%m/%d"):
         try:
             dt = datetime.strptime(s, fmt)
@@ -201,7 +239,11 @@ _SAMPLE_TYPE_RULES = [
                                r"muscles?|plasma|serum)\b", re.I)),          # "fish pond water" stays water
     ("Landfill Leachate", _rx(r"leachates?")),
     # wastewater/landfill words only when no river or lake word: "river water below a WWTP effluent" is surface water
-    ("Waste Water (Unsepecified)", re.compile(rf"^(?!.*\b(?:{_SURFACE_WORDS})\b).*\b(?:effluents?|influents?|sewage|"
+    ("Waste Water Effluent", re.compile(rf"^(?!.*\b(?:{_SURFACE_WORDS})\b).*\b(?:effluents?|outfalls?|"
+                                        r"treated\s*waste\s*waters?|discharges?)\b", re.I)),
+    ("Waste Water Influent", re.compile(rf"^(?!.*\b(?:{_SURFACE_WORDS})\b).*\b(?:influents?|raw\s*sewage|"
+                                        r"raw\s*waste\s*waters?|untreated\s*waste\s*waters?)\b", re.I)),
+    ("Waste Water (Unsepecified)", re.compile(rf"^(?!.*\b(?:{_SURFACE_WORDS})\b).*\b(?:sewage|"
                                               r"waste\s*waters?|wastewaters?)\b", re.I)),
     ("Landfill Leachate", re.compile(rf"^(?!.*\b(?:{_SURFACE_WORDS})\b).*\blandfills?\b", re.I)),
     ("Ocean_Marine_or_Sea", _rx(r"seas?|sea\s*waters?|seawaters?|marine|oceans?|oceanic|coastal|coasts?|estuar(?:y|ies|ine)|"
@@ -244,13 +286,6 @@ def norm_method(raw: str | None) -> str:
     if _LCMS_WORDS.search(s):
         return METHOD_UNNAMED
     return METHOD_UNKNOWN
-    s = str(raw)
-    m = re.search(r"EPA\s*(?:Method\s*)?(\d{3,4}(?:\.\d)?)", s, re.I)
-    if m:
-        return f"EPA {m.group(1)}"
-    if re.search(r"LC|MS|SPE|chromatograph|spectromet", s, re.I):
-        return METHOD_UNNAMED
-    return METHOD_UNKNOWN
 
 
 def _skey(name: str) -> str:
@@ -270,7 +305,9 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
     """
     issues: list[dict] = []
     paper = extraction.get("paper", {})
+    article = re.sub(r"\s+", "_", str(article).strip())   # protocol section 1: Author_et_al_YYYY
     period = parse_date(paper.get("sampling_period_text"))
+    china = bool(re.search(r"\bchina\b|\bPRC\b", str(paper.get("country") or ""), re.I))
 
     sites: dict[tuple, dict] = {}
     by_name: dict[str, list[dict]] = defaultdict(list)
@@ -284,20 +321,28 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
             issues.append({"level": "warn", "sample": s["sample_name"], "issue": "site has no coordinates",
                            "source": s.get("source")})
         d = parse_date(s.get("sample_date")) if s.get("sample_date") else period
+        if d.get("note"):
+            issues.append({"level": "review", "sample": s["sample_name"], "issue": f"DATE_FORMAT: {d['note']}",
+                           "source": s.get("source")})
         rec = dict(name=s["sample_name"], type=norm_sample_type(s.get("sample_type")), lat=lat, lon=lon,
                    year=d["year"] or period["year"], month=d["month"], date=d["date"], time=d.get("time"),
-                   depth=s.get("sampling_depth_m"), source=s.get("source"))
+                   depth=s.get("sampling_depth_m"), source=s.get("source"), water_body=s.get("water_body"))
         sites[(_skey(s["sample_name"]), rec["type"])] = rec
         by_name[_skey(s["sample_name"])].append(rec)
 
     rows: dict[tuple, dict] = {}
     prov: list[dict] = []
     unknown_compounds: set[str] = set()
+    extra_cols: list[str] = []   # protocol section 2: compounds not in the template, after Suspended Sediment
     for m in extraction.get("measurements", []):
         comp = schema.canonical_compound(m["compound"])
         if comp is None:
-            unknown_compounds.add(m["compound"])
-            continue
+            comp = re.sub(r"\s+", " ", str(m["compound"]).strip())
+            if not comp or comp in schema.columns:
+                continue
+            unknown_compounds.add(comp)
+            if comp not in extra_cols:
+                extra_cols.append(comp)
         unit, factor = norm_unit(m.get("unit"))
         if unit is None:
             issues.append({"level": "error", "sample": m["sample_name"],
@@ -319,7 +364,7 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
             issues.append({"level": "warn", "sample": m["sample_name"],
                            "issue": "measurement has no matching site (no coords)", "source": m.get("source")})
             site = dict(name=m["sample_name"], type=mtype, lat=None, lon=None, year=period["year"],
-                        month=period["month"], date=None, depth=None, source=None)
+                        month=period["month"], date=None, depth=None, source=None, water_body=None)
         stype = mtype or site["type"]
         rk = (site["name"], stype)
         row = rows.setdefault(rk, {
@@ -329,8 +374,12 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
             "Sampling Year": site["year"], "Sampling Month": site["month"],
             "Sample Date (MM/DD/YYY)": site["date"], "Sample Time": site.get("time"),
             "Analysis Method": norm_method(paper.get("analysis_method")),
-            "Sampling Depth (m)": site["depth"], "Units": unit,
+            "Sampling Depth (m)": site["depth"], "Units": unit, "Water Body": site.get("water_body"),
         })
+        if row["Units"] != unit:   # protocol section 4: one unit per row
+            issues.append({"level": "error", "sample": site["name"], "source": m.get("source"),
+                           "issue": f"UNIT_MIX: {comp} is in {unit} but the row is in {row['Units']}; value not written"})
+            continue
         if comp in row and row[comp] not in (None, val):
             issues.append({"level": "warn", "sample": site["name"],
                            "issue": f"duplicate {comp}: kept {row[comp]!r}, saw {val!r}", "source": m.get("source")})
@@ -342,7 +391,7 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
 
     for c in sorted(unknown_compounds):
         issues.append({"level": "info", "sample": "*",
-                       "issue": f"compound '{c}' is not in the lab's 56-compound list; skipped", "source": None})
+                       "issue": f"compound '{c}' is not in the template; kept as an extra column", "source": None})
     for f in extraction.get("flags", []):
         issues.append({"level": "review", "sample": "*", "issue": f, "source": "model flag"})
         if _OMITTED.search(str(f)):
@@ -361,44 +410,84 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
         issues.append({"level": "error", "sample": "*", "source": "extract",
                        "issue": "SECONDARY_DATA: model flags say these values come from other published studies"})
 
+    # isomers (protocol section 2): linear + branched summed only when both are numbers for that sample
+    # and the paper gives no total; the isomer columns themselves stay as extra columns
+    for row in rows.values():
+        for total in ("PFOS", "PFOA", "PFHxS"):
+            lin = next((c for c in extra_cols if re.fullmatch(rf"(?:l|lin|n)[-_ ]?{total}|{total}\s*\((?:l|lin|linear)\)|linear\s*{total}", c, re.I)), None)
+            br = next((c for c in extra_cols if re.fullmatch(rf"(?:br|b)[-_ ]?{total}|{total}\s*\((?:br|branched)\)|branched\s*{total}", c, re.I)), None)
+            if not lin or not br or row.get(total) not in (None, ""):
+                continue
+            try:
+                a, b = float(row.get(lin)), float(row.get(br))
+            except (TypeError, ValueError):
+                if row.get(lin) not in (None, "") or row.get(br) not in (None, ""):
+                    issues.append({"level": "review", "sample": row["Sample Name"], "source": None,
+                                   "issue": f"ISOMERS: {total} total left blank ({lin}={row.get(lin)!r}, {br}={row.get(br)!r})"})
+                continue
+            row[total] = _fmt_num(a + b)
+            issues.append({"level": "review", "sample": row["Sample Name"], "source": None,
+                           "issue": f"ISOMERS: {total} = {lin} + {br} ({row.get(lin)} + {row.get(br)}); paper gives no total"})
+
+    out_cols = list(schema.columns) + ["Water Body"] + extra_cols
     out_rows = []
     for row in rows.values():
-        out_rows.append({col: row.get(col) for col in schema.columns})
+        out_rows.append({col: row.get(col) for col in out_cols})
+        if row.get("Sample Type") == "Other":
+            issues.append({"level": "review", "sample": row["Sample Name"], "source": None,
+                           "issue": "OTHER_MATRIX: sample type is Other (e.g. SPM, pore water, sludge); "
+                                    "protocol section 5 keeps these on their own sheet, not in the template"})
+        if china and row.get("Latitude") is not None:
+            issues.append({"level": "review", "sample": row["Sample Name"], "source": None,
+                           "issue": "GCJ02: China site; coordinates entered as published, check for GCJ-02"})
     has_values = {_skey(r["Sample Name"]) for r in out_rows}
     site_list = [{"Sample Name": r["name"], "Sample Type": r["type"], "Latitude": r["lat"], "Longitude": r["lon"],
                   "Sampling Year": r["year"], "Sampling Month": r["month"], "Sample Date (MM/DD/YYY)": r["date"],
                   "Sample Time": r.get("time"), "Has PFAS values": _skey(r["name"]) in has_values, "Source": r["source"]}
                  for r in sites.values()]
     # paper-specific detection limits -> the lab's "LODs" tab (compound, LOD, LOQ)
-    lods: dict[str, dict] = {}
+    # protocol section 3: the limit must match the compound AND the matrix; raw values are kept as reported
+    lods: dict[tuple, dict] = {}
     for l in extraction.get("lods", []) or []:
         comp = schema.canonical_compound(l.get("compound", ""))
         if comp is None:
             continue
         unit, factor = norm_unit(l.get("unit"))
-        if comp in lods and lods[comp]["Units"] != unit:
+        ltype = norm_sample_type(l.get("sample_type"))
+        key = (comp, ltype)
+        if key in lods and lods[key]["Units"] != unit:
             issues.append({"level": "warn", "sample": "*", "source": l.get("source"),
-                           "issue": f"two LOD tables for {comp} in different units; kept the first"})
+                           "issue": f"two LOD tables for {comp} ({ltype or 'no matrix'}) in different units; kept the first"})
             continue
-        rec = lods.setdefault(comp, {"Compound": comp, "LOD_Limit of Detection": None,
-                                     "LOQ_Limit of Quantification": None, "Units": unit,
-                                     "Sample Type": norm_sample_type(l.get("sample_type")), "Source": l.get("source")})
+        rec = lods.setdefault(key, {"Compound": comp, "LOD_Limit of Detection": None,
+                                    "LOQ_Limit of Quantification": None, "Units": unit,
+                                    "Sample Type": ltype, "Source": l.get("source"),
+                                    "LOD as reported": l.get("lod"), "LOQ as reported": l.get("loq"),
+                                    "Unit as reported": l.get("unit")})
         for key, col in (("lod", "LOD_Limit of Detection"), ("loq", "LOQ_Limit of Quantification")):
             if l.get(key) not in (None, "") and factor is not None:
                 v, err = norm_value(str(l[key]), factor)
                 if not err and v is not None:
                     rec[col] = v
-    lod_rows = [lods[c] for c in schema.compounds if c in lods]
+    lod_rows = sorted(lods.values(), key=lambda r: (schema.compounds.index(r["Compound"]), str(r["Sample Type"])))
+
+    def limit_for(comp, stype, unit):
+        """Same matrix first; a table with no matrix applies to all samples in its unit."""
+        for key in ((comp, stype), (comp, None)):
+            if key in lods:
+                return lods[key]
+        same_unit = [r for (c, _), r in lods.items() if c == comp and r["Units"] == unit]
+        return same_unit[0] if len(same_unit) == 1 else None
 
     # non-detects -> "<limit" from the paper's own limit table (marker kept and flagged when there is none)
     nd_notes: dict[tuple, int] = defaultdict(int)
     replaced: dict[tuple, str] = {}
     for row in out_rows:
-        for comp in schema.compounds:
+        for comp in list(schema.compounds) + extra_cols:
             v = row.get(comp)
             if not (isinstance(v, str) and _ND.match(v)):
                 continue
-            new, note = nd_to_limit(v, lods.get(comp), row.get("Units"))
+            new, note = nd_to_limit(v, limit_for(comp, row.get("Sample Type"), row.get("Units")), row.get("Units"))
             if note:
                 nd_notes[(comp, v, note)] += 1
             if new != v:
@@ -425,4 +514,4 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
         pub_year = None
     issues.extend(qc_records(out_rows, schema.compounds, prov, lod_rows, pub_year))
     return {"rows": out_rows, "provenance": prov, "issues": issues, "sites": site_list,
-            "lods": lod_rows, "overview": overview}
+            "lods": lod_rows, "overview": overview, "columns": out_cols}

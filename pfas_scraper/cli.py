@@ -112,7 +112,7 @@ def cmd_run(args):
                                      "issue": "model output hit the token limit: extraction is INCOMPLETE, split the SI and rerun"})
 
         stem = f"{p['id']}_PFASDATA"
-        _write_csv(out / f"{stem}.csv", res["rows"], list(schema.columns))
+        _write_csv(out / f"{stem}.csv", res["rows"], res["columns"])   # template + Water Body + extra compounds
         if res["provenance"]:
             _write_csv(out / f"{p['id']}_provenance.csv", res["provenance"], list(res["provenance"][0].keys()))
         if res["sites"]:

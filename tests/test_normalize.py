@@ -15,11 +15,11 @@ def test_values_and_units():
     assert norm_value("ND", 1.0) == ("ND", None)
     assert norm_value("n.d.", 1.0) == ("ND", None)
     assert norm_value("<LOQ", 1.0) == ("<LOQ", None)
-    assert norm_value("1,234.5", 1.0) == (1234.5, None)
+    assert norm_value("1,234.5", 1.0) == ("1234.5", None)   # printed decimals kept as text
     assert norm_value("", 1.0) == (None, None)
     assert norm_value("abc", 1.0)[1] is not None
     assert norm_unit("ng L⁻¹") == ("ng/L", 1.0)
-    assert norm_unit("ng/g dw") == ("ng/g", 1.0)
+    assert norm_unit("ng/g dw") == ("ng/g dw", 1.0)        # basis kept (protocol section 4)
 
 
 def test_coords():
@@ -76,7 +76,7 @@ def test_lab_vocabulary():
     assert norm_method("SPE + LC-MS/MS") == "Unnamed_SPE_LCMS_MS"
     assert norm_method(None) == "Undisclosed"
     assert norm_sample_type("drinking water") == "Tap Water"
-    assert norm_sample_type("WWTP effluent") == "Waste Water (Unsepecified)"
+    assert norm_sample_type("WWTP effluent") == "Waste Water Effluent"
     assert norm_sample_type("groundwater well") == "Ground Water"
 
 
@@ -111,3 +111,74 @@ def test_methods_and_sample_types_international():
     assert norm_sample_type("fish pond water") == "Surface Water"
     assert norm_sample_type("river water below WWTP effluent") == "Surface Water"
     assert norm_sample_type("seasonal river water") == "Surface Water"
+
+
+def test_protocol_values_units_dates():
+    # section 3: printed decimals, ">x", no space after "<"
+    assert norm_value("0.380", 1.0) == ("0.380", None)
+    assert norm_value(">250", 1.0) == (">250", None)
+    assert norm_value("< 0.8", 1.0) == ("<0.8", None)
+    assert norm_value("0", 1.0) == ("0", None)
+    # section 4: basis kept, converted to ng/g
+    assert norm_unit("pg/g dw") == ("ng/g dw", 1e-3)
+    assert norm_unit("ng g-1 ww") == ("ng/g ww", 1.0)
+    assert norm_unit("ng/g (dry weight)") == ("ng/g dw", 1.0)
+    assert norm_unit("ng/g") == ("ng/g", 1.0)
+    # section 7: decimals as printed, not rounded
+    assert parse_coord("30.75277712", "lat") == (30.75277712, None)
+    # section 8: DD/MM detected, ambiguous dates flagged
+    d = parse_date("25/09/2016")
+    assert d["month"] == 9 and d["date"] == "9/25/2016" and "DD/MM" in d["note"]
+    assert "could be DD/MM" in parse_date("05/09/2016")["note"]
+    # section 5: effluent / influent
+    assert norm_sample_type("raw sewage") == "Waste Water Influent"
+    assert norm_sample_type("WWTP influent") == "Waste Water Influent"
+    assert norm_sample_type("wastewater") == "Waste Water (Unsepecified)"
+
+
+def _mini_schema():
+    from pfas_scraper.schema import LabSchema, META_COLS, TRAILING_COLS, _EXTRA_ALIASES, _key
+    comps = ["PFOS", "PFOA", "PFHxS", "PFUnDA", "GenX", "6:2 FTS", "9-Cl-PF3ONS", "NMeFOSA", "PFMOPrA"]
+    idx = {_key(c): c for c in comps}
+    for t, al in _EXTRA_ALIASES.items():
+        if t in comps:
+            for a in al:
+                idx.setdefault(_key(a), t)
+    return LabSchema(tuple(META_COLS + comps + TRAILING_COLS), tuple(comps), idx)
+
+
+def test_protocol_join_rules():
+    s = _mini_schema()
+    assert s.canonical_compound("6:2 FTSA") == "6:2 FTS"
+    assert s.canonical_compound("F-53B (major)") == "9-Cl-PF3ONS"
+    assert s.canonical_compound("PFMPA") == "PFMOPrA"
+    assert s.canonical_compound("MeFOSA") == "NMeFOSA"
+    assert s.canonical_compound("L-PFOS") is None and s.canonical_compound("PFOS (linear)") is None
+    ext = {
+        "paper": {"first_author": "T", "year": 2020, "sampling_period_text": "April 2019", "country": "China"},
+        "sites": [{"sample_name": "S1", "sample_type": "river", "latitude": "30.1", "longitude": "120.2", "source": "x"},
+                  {"sample_name": "D1", "sample_type": "sediment", "latitude": "30.1", "longitude": "120.2", "source": "x"}],
+        "measurements": [
+            {"sample_name": "S1", "sample_type": "river", "compound": "L-PFOS", "value": "1.20", "unit": "ng/L", "source": "x"},
+            {"sample_name": "S1", "sample_type": "river", "compound": "br-PFOS", "value": "0.30", "unit": "ng/L", "source": "x"},
+            {"sample_name": "S1", "sample_type": "river", "compound": "PFOA", "value": "ND", "unit": "ng/L", "source": "x"},
+            {"sample_name": "S1", "sample_type": "river", "compound": "HFPO-TA", "value": "n.d.", "unit": "ng/L", "source": "x"},
+            {"sample_name": "D1", "sample_type": "sediment", "compound": "PFOA", "value": "ND", "unit": "ng/g dw", "source": "x"},
+        ],
+        "lods": [{"compound": "PFOA", "lod": "0.05", "unit": "ng/L", "sample_type": "surface water", "source": "T S1"},
+                 {"compound": "PFOA", "lod": "20", "unit": "pg/g dw", "sample_type": "sediment", "source": "T S1"}],
+        "flags": [],
+    }
+    out = to_rows(ext, s, "T et al 2020")
+    w = next(r for r in out["rows"] if r["Sample Name"] == "S1")
+    d = next(r for r in out["rows"] if r["Sample Name"] == "D1")
+    assert w["Article (Author et al YYYY)"] == "T_et_al_2020"
+    assert w["PFOS"] == 1.5 and w["L-PFOS"] == "1.20"            # isomer sum, isomers kept as extras
+    assert w["PFOA"] == "<0.05" and d["PFOA"] == "<0.02"          # limit per matrix, converted
+    assert d["Units"] == "ng/g dw"
+    assert w["HFPO-TA"] == "ND"                                    # extra compound, no limit
+    assert out["columns"][-3:] == ["L-PFOS", "br-PFOS", "HFPO-TA"]
+    codes = {i["issue"].split(":")[0] for i in out["issues"]}
+    assert {"GCJ02", "ISOMERS"} <= codes
+    lim = next(l for l in out["lods"] if l["Sample Type"] == "Sediment or Soil")
+    assert lim["LOD as reported"] == "20" and lim["Unit as reported"] == "pg/g dw"
