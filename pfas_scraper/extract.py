@@ -38,7 +38,7 @@ Rules:
 10. Set paper.data_origin: "primary" if the authors collected and analyzed these samples themselves; "compiled" if the values are taken from other published studies (reviews, meta-analyses, national compilations); "modelled" if they are model outputs. For compiled or modelled papers, still record what is printed, but say so.
 11. Never geocode. If a site is only named (a city, a river, a plant) or only shown on a map, leave latitude/longitude empty and describe its location from the text in flags. Never use a river or city centroid. Record the coordinate system when printed (UTM zone, national grid, GCJ-02) in flags, and flag sites at or near military bases and drinking-water intakes.
 11b. Dates: if a date could be read as MM/DD or DD/MM, say in flags which reading the text supports (e.g. "sampled in September 2016"). Fiscal years and seasons go in flags, not as dates.
-12. Be complete. Every cell of a per-sample table counts, including non-detects: a dataset that keeps only detected values is biased and unusable. Never skip cells "for brevity". To keep output short, record a sample's non-detect cells as ONE non_detects entry listing those compounds, instead of one measurement each. Cells that mean "not analyzed" (blank, "-", "NA", "n.a.") are not non-detects: leave them out.
+12. Be complete. Every cell of a per-sample table counts, including non-detects: a dataset that keeps only detected values is biased and unusable. Never skip cells "for brevity". To keep output short, copy per-sample concentration tables printed in the text as value_tables: list the compound columns once, then one row per sample with its values in the same order, every cell verbatim ("0.380", "ND", "<0.05", "-", ""). Use measurements only for values that are not in such a table. Write value_tables before sites. Keep each source short (e.g. "Table S2").
 13. Spreadsheet data ([sheet: ...] chunks, given as CSV) with more than about 10 samples: do NOT transcribe the cells. Describe the table in table_maps instead and the code will read every cell. Large sheets are shown truncated for this reason; a table map still covers all rows. Sites that a table map covers need no entry in sites unless the coordinates come from somewhere else (then give one site per sample name in the map, or one site named like the map's fixed sample_name)."""
 
 TOOL = {
@@ -106,6 +106,31 @@ TOOL = {
                         "source": {"type": "string"},
                     },
                     "required": ["sample_name", "compounds", "value", "unit", "source"],
+                },
+            },
+            "value_tables": {
+                "type": "array",
+                "description": "Per-sample concentration tables printed in the text, copied compactly: compounds once, one row of values per sample.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "source": {"type": "string", "description": "e.g. 'Table S2'"},
+                        "unit": {"type": "string", "description": "e.g. 'ng/L', 'ng/g dw'"},
+                        "sample_type": {"type": "string", "description": "for the whole table, unless a row gives its own"},
+                        "compounds": {"type": "array", "items": {"type": "string"},
+                                      "description": "column headers as printed, in order"},
+                        "rows": {"type": "array", "items": {
+                            "type": "object",
+                            "properties": {
+                                "sample_name": {"type": "string"},
+                                "sample_type": {"type": "string"},
+                                "values": {"type": "array", "items": {"type": "string"},
+                                           "description": "verbatim, same order and length as compounds"},
+                            },
+                            "required": ["sample_name", "values"],
+                        }},
+                    },
+                    "required": ["source", "unit", "compounds", "rows"],
                 },
             },
             "table_maps": {

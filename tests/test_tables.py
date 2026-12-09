@@ -89,3 +89,16 @@ def test_europe_pmc_tables_keep_columns():
           "<tr><td>R1</td><td>0.38</td></tr></table></body><back><ref-list>refs</ref-list></back></article>"
     txt = "".join(_xml_text(xml))
     assert "R1\t0.38" in txt and "refs" not in txt
+
+
+def test_value_tables_expand_to_measurements():
+    from pfas_scraper.tables import expand
+    ext = {"sites": [], "measurements": [], "flags": [],
+           "value_tables": [{"source": "Table 2", "unit": "ng/L", "sample_type": "river water",
+                             "compounds": ["PFOA", "PFOS", "PFBS"],
+                             "rows": [{"sample_name": "S1", "values": ["0.380", "ND", "-"]},
+                                      {"sample_name": "S2", "values": ["1.2", "<0.05"]}]}]}
+    out, issues = expand(ext, [], None)
+    got = {(m["sample_name"], m["compound"]): m["value"] for m in out["measurements"]}
+    assert got == {("S1", "PFOA"): "0.380", ("S1", "PFOS"): "ND"}          # "-" = not analysed
+    assert any("VALUE_TABLE_ROW" in i["issue"] and i["sample"] == "S2" for i in issues)
