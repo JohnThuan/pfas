@@ -1,0 +1,202 @@
+{
+ "paper": {
+  "first_author": "Petre",
+  "year": 2022,
+  "analysis_method": "LC-MS/MS",
+  "sampling_period_text": "2018-2020",
+  "country": "USA",
+  "state_or_region": "North Carolina",
+  "data_origin": "primary"
+ },
+ "sites": [],
+ "measurements": [],
+ "table_maps": [
+  {
+   "chunk": "SI:PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.xlsx p1",
+   "header_cells": [
+    "Compound Name",
+    "PFOS (ng/L)"
+   ],
+   "layout": "wide",
+   "sample_name": "Kings Bluff",
+   "sample_type": "Surface Water",
+   "date_column": "Date",
+   "zero_means": "non-detect",
+   "source": "SI sheet Kings Bluff"
+  },
+  {
+   "chunk": "SI:PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.xlsx p2",
+   "header_cells": [
+    "Date",
+    "PFOS (ng/L)"
+   ],
+   "layout": "wide",
+   "sample_name": "Bynum",
+   "sample_type": "Surface Water",
+   "date_column": "Date",
+   "zero_means": "non-detect",
+   "source": "SI sheet Bynum"
+  },
+  {
+   "chunk": "SI:PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.xlsx p3",
+   "header_cells": [
+    "Date",
+    "PFOS (ng/L)"
+   ],
+   "layout": "wide",
+   "sample_name": "CCA",
+   "sample_type": "Surface Water",
+   "date_column": "Date",
+   "zero_means": "non-detect",
+   "source": "SI sheet CCA"
+  },
+  {
+   "chunk": "SI:PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.xlsx p4",
+   "header_cells": [
+    "Date",
+    "PFOS (ng/L)"
+   ],
+   "layout": "wide",
+   "sample_name": "CCB",
+   "sample_type": "Surface Water",
+   "date_column": "Date",
+   "zero_means": "non-detect",
+   "source": "SI sheet CCB"
+  },
+  {
+   "chunk": "SI:PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.xlsx p5",
+   "header_cells": [
+    "Date",
+    "PFOS (ng/L)"
+   ],
+   "layout": "wide",
+   "sample_name": "CCC",
+   "sample_type": "Surface Water",
+   "date_column": "Date",
+   "zero_means": "non-detect",
+   "source": "SI sheet CCC"
+  },
+  {
+   "chunk": "SI:PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.xlsx p6",
+   "header_cells": [
+    "Date",
+    "PFOS (ng/L)"
+   ],
+   "layout": "wide",
+   "sample_name": "CCD",
+   "sample_type": "Surface Water",
+   "date_column": "Date",
+   "zero_means": "non-detect",
+   "source": "SI sheet CCD"
+  },
+  {
+   "chunk": "SI:PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.xlsx p7",
+   "header_cells": [
+    "Date",
+    "PFOS (ng/L)"
+   ],
+   "layout": "wide",
+   "sample_name": "Burlington Upstream",
+   "sample_type": "Surface Water",
+   "date_column": "Date",
+   "zero_means": "non-detect",
+   "source": "SI sheet Burlington Upstream"
+  },
+  {
+   "chunk": "SI:PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.xlsx p8",
+   "header_cells": [
+    "Date",
+    "PFOS (ng/L)"
+   ],
+   "layout": "wide",
+   "sample_name": "Burlington Downstream",
+   "sample_type": "Surface Water",
+   "date_column": "Date",
+   "zero_means": "non-detect",
+   "source": "SI sheet Burlington Downstream"
+  },
+  {
+   "chunk": "SI:PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.xlsx p9",
+   "header_cells": [
+    "Date",
+    "PFOS (ng/L)"
+   ],
+   "layout": "wide",
+   "sample_name": "H1",
+   "sample_type": "Surface Water",
+   "date_column": "Date",
+   "zero_means": "non-detect",
+   "source": "SI sheet H1"
+  },
+  {
+   "chunk": "SI:PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.xlsx p10",
+   "header_cells": [
+    "Date",
+    "PFOS (ng/L)"
+   ],
+   "layout": "wide",
+   "sample_name": "H2",
+   "sample_type": "Surface Water",
+   "date_column": "Date",
+   "zero_means": "non-detect",
+   "source": "SI sheet H2"
+  },
+  {
+   "chunk": "SI:PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.xlsx p11",
+   "header_cells": [
+    "Date",
+    "PFOS (ng/L)"
+   ],
+   "layout": "wide",
+   "sample_name": "H3",
+   "sample_type": "Surface Water",
+   "date_column": "Date",
+   "zero_means": "non-detect",
+   "source": "SI sheet H3"
+  },
+  {
+   "chunk": "SI:PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.xlsx p12",
+   "header_cells": [
+    "Date",
+    "PFOS (ng/L)"
+   ],
+   "layout": "wide",
+   "sample_name": "H4",
+   "sample_type": "Surface Water",
+   "date_column": "Date",
+   "zero_means": "non-detect",
+   "source": "SI sheet H4"
+  },
+  {
+   "chunk": "SI:PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.xlsx p13",
+   "header_cells": [
+    "Date",
+    "PFOS (ng/L)"
+   ],
+   "layout": "wide",
+   "sample_name": "J1",
+   "sample_type": "Surface Water",
+   "date_column": "Date",
+   "zero_means": "non-detect",
+   "source": "SI sheet J1"
+  },
+  {
+   "chunk": "SI:PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.xlsx p14",
+   "header_cells": [
+    "Date",
+    "PFOS (ng/L)"
+   ],
+   "layout": "wide",
+   "sample_name": "J2",
+   "sample_type": "Surface Water",
+   "date_column": "Date",
+   "zero_means": "non-detect",
+   "source": "SI sheet J2"
+  }
+ ],
+ "flags": [],
+ "_meta": {
+  "backend": "fixture",
+  "model": "hand-written table_maps in the shape the model returns"
+ }
+}

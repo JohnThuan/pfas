@@ -4,7 +4,8 @@ Routes, tried in order for each DOI (all free, all legal):
   1. OpenAlex   (api.openalex.org)      metadata + where open-access copies live
   2. Unpaywall  (api.unpaywall.org)     best legal open-access PDF for a DOI
   3. Landing page of the article        scan for SI / data links (mmc1.docx, ESM, suppl_file, Zenodo...)
-  4. Elsevier TDM API (optional key)    full text + SI objects for ScienceDirect papers
+  4. Europe PMC (papers with a PMCID)   SI bundle + full-text XML; works when MDPI/ACS/PMC pages 403
+  5. Elsevier TDM API (optional key)    full text + SI objects for ScienceDirect papers
 
 Nothing here logs in anywhere or works around a paywall. If a file isn't
 openly reachable, the DOI is recorded as blocked with the reason, so the
@@ -12,7 +13,10 @@ lab knows which ones need library access or a text-mining key.
 
 Environment variables:
   PFAS_CONTACT_EMAIL   required by Unpaywall; also sent to OpenAlex (polite pool)
-  ELSEVIER_API_KEY     optional; from dev.elsevier.com (institutional access)
+  ELSEVIER_API_KEY     optional; from dev.elsevier.com. Open-access articles work from
+                       anywhere; subscribed articles only from the campus network/VPN
+  ELSEVIER_INSTTOKEN   optional; institutional token from Elsevier (via the library) that
+                       grants the subscription off campus
 """
 from __future__ import annotations
 
@@ -32,6 +36,7 @@ import requests
 OPENALEX = "https://api.openalex.org"
 UNPAYWALL = "https://api.unpaywall.org/v2"
 ELSEVIER = "https://api.elsevier.com/content"
+EUROPEPMC = "https://www.ebi.ac.uk/europepmc/webservices/rest"
 
 FILE_EXT = (".pdf", ".docx", ".doc", ".xlsx", ".xls", ".csv", ".zip", ".txt")
 SI_WORDS = re.compile(r"supplement|supporting[\s_-]*info|\bsuppl|\bmmc\d|\besm\b|appendix\s*[a-z]?\b|\bS\d\b|"
@@ -39,6 +44,7 @@ SI_WORDS = re.compile(r"supplement|supporting[\s_-]*info|\bsuppl|\bmmc\d|\besm\b
 SI_URL = re.compile(r"mmc\d+\.\w+|/esm/|suppl_file|/suppl/|downloadSupplement|supplementary|/s\d+(?:$|[?#])|"
                     r"zenodo\.org/record|figshare\.com|pangaea\.de|datadryad\.org|osf\.io|data\.mendeley\.com", re.I)
 DATA_REPO = re.compile(r"zenodo\.org|figshare\.com|pangaea\.de|datadryad\.org|osf\.io|data\.mendeley\.com", re.I)
+FULLTEXT_XML = ("elsevier_fulltext.xml", "europepmc_fulltext.xml")
 
 
 def norm_doi(raw: str) -> str | None:
@@ -159,10 +165,13 @@ class FetchResult:
 # ---------------------------------------------------------------- fetcher
 class Fetcher:
     def __init__(self, out_dir: Path, email: str | None = None, elsevier_key: str | None = None,
-                 session: requests.Session | None = None, delay: float = 1.0, max_mb: int = 60):
+                 session: requests.Session | None = None, delay: float = 1.0, max_mb: int = 60,
+                 elsevier_insttoken: str | None = None):
         self.out = Path(out_dir)
         self.email = email or os.environ.get("PFAS_CONTACT_EMAIL")
         self.els_key = elsevier_key or os.environ.get("ELSEVIER_API_KEY")
+        self.els_token = elsevier_insttoken or os.environ.get("ELSEVIER_INSTTOKEN")
+        self.oa_key = os.environ.get("OPENALEX_API_KEY")
         self.s = session or requests.Session()
         ua = "GlobalPFAS-scraper/0.1 (academic research; UMass Amherst)"
         if self.email:
@@ -180,8 +189,14 @@ class Fetcher:
         self._last[host] = time.time()
         return self.s.get(url, timeout=kw.pop("timeout", 30), **kw)
 
+    def _oa_params(self) -> dict:
+        p = {"mailto": self.email} if self.email else {}
+        if self.oa_key:
+            p["api_key"] = self.oa_key
+        return p
+
     def openalex(self, doi: str) -> dict | None:
-        params = {"mailto": self.email} if self.email else {}
+        params = self._oa_params()
         r = self._get(f"{OPENALEX}/works/https://doi.org/{quote(doi, safe='/')}", params=params)
         return r.json() if r.status_code == 200 else None
 
@@ -196,9 +211,7 @@ class Fetcher:
         out = []
         flt = "is_oa:true,type:article" if oa_only else "type:article"
         for page in range(1, pages + 1):
-            params = {"search": query, "filter": flt, "per-page": per_page, "page": page}
-            if self.email:
-                params["mailto"] = self.email
+            params = {"search": query, "filter": flt, "per-page": per_page, "page": page, **self._oa_params()}
             r = self._get(f"{OPENALEX}/works", params=params)
             if r.status_code != 200:
                 break
@@ -273,7 +286,10 @@ class Fetcher:
             base += ".bin"
         return base
 
-    def _unzip(self, path: Path) -> list[Path]:
+    def _unzip(self, path: Path, depth: int = 0) -> list[Path]:
+        """Flatten a zip into data files. Publishers nest the real SI in an inner zip
+        (MDPI: s001.zip inside the Europe PMC bundle), so recurse one level. Figures
+        (.jpg/.gif) are not in FILE_EXT and are dropped."""
         if path.suffix.lower() != ".zip":
             return [path]
         out = []
@@ -281,24 +297,83 @@ class Fetcher:
             with zipfile.ZipFile(path) as z:
                 for m in z.infolist():
                     name = Path(m.filename).name
-                    if not name or not name.lower().endswith(FILE_EXT) or name.lower().endswith(".zip"):
+                    if not name or not name.lower().endswith(FILE_EXT):
+                        continue
+                    if m.file_size > self.max_bytes:
                         continue
                     target = path.parent / f"{path.stem}__{name}"
                     target.write_bytes(z.read(m))   # flattened: no path traversal
+                    if name.lower().endswith(".zip"):
+                        if depth < 1:
+                            out += self._unzip(target, depth + 1)
+                        continue
                     out.append(target)
         except zipfile.BadZipFile:
             return []
         return out
 
+    # -- Europe PMC: open-access SI bundle and JATS full text, keyed by PMCID
+    @staticmethod
+    def pmcid(work: dict) -> str | None:
+        raw = (work.get("ids") or {}).get("pmcid")
+        if not raw:
+            return None
+        num = re.sub(r"(?i)^pmc", "", str(raw).rstrip("/").split("/")[-1])
+        return f"PMC{num}" if num.isdigit() else None
+
+    def europepmc(self, pmcid: str, folder: Path, res: FetchResult, need_text: bool, need_si: bool):
+        if need_si:
+            dest = folder / "si" / "europepmc_supp.zip"
+            try:
+                r = self._get(f"{EUROPEPMC}/{pmcid}/supplementaryFiles", timeout=180)
+            except requests.RequestException as e:
+                r = None
+                res.notes.append(f"Europe PMC SI: {type(e).__name__}")
+            if r is not None and r.status_code == 200 and r.content[:2] == b"PK":
+                if len(r.content) > self.max_bytes:
+                    res.notes.append(f"Europe PMC SI larger than {self.max_bytes // 2**20} MB")
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(r.content)
+                    files = self._unzip(dest)
+                    res.si_paths += [str(x) for x in files]
+                    res.notes.append(f"Europe PMC: {len(files)} SI file(s)")
+            elif r is not None:
+                res.notes.append(f"Europe PMC SI: none (HTTP {r.status_code})")
+        if need_text:
+            try:
+                r = self._get(f"{EUROPEPMC}/{pmcid}/fullTextXML", timeout=120)
+            except requests.RequestException as e:
+                res.notes.append(f"Europe PMC full text: {type(e).__name__}")
+                return
+            if r.status_code == 200 and "<body" in r.text:
+                (folder / "europepmc_fulltext.xml").write_text(r.text, encoding="utf-8")
+                res.notes.append("main text from Europe PMC full-text XML")
+            else:
+                res.notes.append(f"Europe PMC full text: none (HTTP {r.status_code})")
+
     # -- Elsevier text-and-data-mining API (only with a key)
+    def _els_headers(self, **extra) -> dict:
+        h = {"X-ELS-APIKey": self.els_key, **extra}
+        if self.els_token:
+            h["X-ELS-Insttoken"] = self.els_token
+        return h
+
     def elsevier(self, doi: str, folder: Path, res: FetchResult):
+        not_entitled = ("not entitled from this network: open-access articles work anywhere, subscribed "
+                        "ones need the campus network/VPN or ELSEVIER_INSTTOKEN")
         r = self._get(f"{ELSEVIER}/article/doi/{quote(doi, safe='/')}",
-                      params={"view": "FULL"},
-                      headers={"X-ELS-APIKey": self.els_key, "Accept": "text/xml"})
+                      params={"view": "FULL"}, headers=self._els_headers(Accept="text/xml"))
+        if r.status_code in (401, 403):
+            res.notes.append(f"Elsevier API HTTP {r.status_code}: {not_entitled}")
+            return
         if r.status_code != 200:
             res.notes.append(f"Elsevier API HTTP {r.status_code}")
             return
         xml = r.text
+        if "<ce:para" not in xml and "<ce:sections" not in xml and "<originalText" not in xml:
+            res.notes.append(f"Elsevier API returned metadata/abstract only, {not_entitled}")
+            return
         (folder / "elsevier_fulltext.xml").write_text(xml, encoding="utf-8")
         # SI files are listed as <object ... ref="mmc1" mimetype="...">URL</object>
         for i, m in enumerate(re.finditer(r'<object[^>]*ref="(mmc\d+)"[^>]*>(https?://[^<]+)</object>', xml)):
@@ -313,7 +388,7 @@ class Fetcher:
 
     def _download_els(self, url: str, folder: Path, ref: str):
         try:
-            r = self._get(url, headers={"X-ELS-APIKey": self.els_key}, timeout=60)
+            r = self._get(url, headers=self._els_headers(), timeout=60)
         except requests.RequestException as e:
             return None, type(e).__name__
         if r.status_code != 200:
@@ -392,13 +467,19 @@ class Fetcher:
             else:
                 res.notes.append(f"SI {Path(urlparse(url).path).name or url}: {err}")
 
-        # 4) Elsevier API for ScienceDirect papers we couldn't get openly
-        if doi.startswith("10.1016/") and self.els_key and (not res.pdf_path or not res.si_paths):
+        # 4) Europe PMC: same open-access files, served without the publisher's bot wall
+        pmc = self.pmcid(w)
+        if pmc and (not res.pdf_path or not res.si_paths):
+            self.europepmc(pmc, folder, res, need_text=not res.pdf_path, need_si=not res.si_paths)
+
+        # 5) Elsevier API for ScienceDirect papers we couldn't get openly
+        has_text = bool(res.pdf_path) or any((folder / n).exists() for n in FULLTEXT_XML)
+        if doi.startswith("10.1016/") and self.els_key and (not has_text or not res.si_paths):
             self.elsevier(doi, folder, res)
-        elif doi.startswith("10.1016/") and not self.els_key and (not res.pdf_path or not res.si_paths):
+        elif doi.startswith("10.1016/") and not self.els_key and (not has_text or not res.si_paths):
             res.notes.append("Elsevier paper: set ELSEVIER_API_KEY to fetch full text + SI via the TDM API")
 
-        has_text = bool(res.pdf_path) or (folder / "elsevier_fulltext.xml").exists()
+        has_text = bool(res.pdf_path) or any((folder / n).exists() for n in FULLTEXT_XML)
         res.status = ("ready" if has_text and res.si_paths else "pdf_only" if has_text
                       else "si_only" if res.si_paths else "blocked")
         return res
@@ -419,8 +500,8 @@ def write_manifest(results: list[FetchResult], out_dir: Path):
     import yaml
     papers = []
     for r in results:
-        main = r.pdf_path or (str(Path(out_dir) / r.paper_id / "elsevier_fulltext.xml")
-                              if (Path(out_dir) / r.paper_id / "elsevier_fulltext.xml").exists() else "")
+        main = r.pdf_path or next((str(Path(out_dir) / r.paper_id / n) for n in FULLTEXT_XML
+                                   if (Path(out_dir) / r.paper_id / n).exists()), "")
         if not main:
             continue
         rel = lambda p: os.path.relpath(p, out_dir)

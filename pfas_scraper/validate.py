@@ -13,6 +13,8 @@ has that the other doesn't.
 from __future__ import annotations
 
 import re
+from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 
 import openpyxl
@@ -51,21 +53,50 @@ def load_gold(path: Path, schema: LabSchema, sheet: str = "Global Data Template"
         d = dict(zip(header, r))
         if d.get("Sample Name") is None:
             continue
+        if not any(_cell(d.get(c)) and _cell(d.get(c))[0] != "txt" for c in schema.compounds):
+            continue   # e.g. a date the lab kept although every compound is "NA": no measurements
         out.append(d)
     return out
+
+
+_DATE_SUFFIX = re.compile(r"_(\d{4}-\d{2}-\d{2})(?: \d{1,2}:\d{2})?(?:_r\d+)?$")
+DATE_COL = "Sample Date (MM/DD/YYY)"
+
+
+def _date_key(v) -> str | None:
+    if v in (None, ""):
+        return None
+    if isinstance(v, datetime):
+        return f"{v.month}/{v.day}/{v.year}"
+    s = str(v).strip()
+    m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)
+    if m:
+        y, mo, d = map(int, m.groups())
+        return f"{mo}/{d}/{y}"
+    m = re.match(r"(\d{1,2})/(\d{1,2})/(\d{4})", s)
+    return f"{int(m.group(1))}/{int(m.group(2))}/{m.group(3)}" if m else s
 
 
 def score(pred_rows: list[dict], gold_rows: list[dict], schema: LabSchema,
           zero_is_nd: bool = False) -> dict:
     gold_names = [_skey(g["Sample Name"]) for g in gold_rows]
     use_type = len(set(gold_names)) < len(gold_names)
+    # time series: the lab repeats the site name on every date, the scraper suffixes the date
+    use_date = len({(n, g.get("Sample Type")) for n, g in zip(gold_names, gold_rows)}) < len(gold_rows)
 
     def key(r):
-        return (_skey(r["Sample Name"]), r.get("Sample Type") if use_type else None)
+        name = str(r["Sample Name"])
+        if use_date:
+            name = _DATE_SUFFIX.sub("", name)
+        return (_skey(name), r.get("Sample Type") if use_type else None,
+                _date_key(r.get(DATE_COL)) if use_date else None)
 
-    gold = {key(g): g for g in gold_rows}
-    pred = {key(p): p for p in pred_rows}
-    matched = [k for k in gold if k in pred]
+    gold: dict = defaultdict(list)
+    pred: dict = defaultdict(list)
+    for g in gold_rows:
+        gold[key(g)].append(g)
+    for p in pred_rows:
+        pred[key(p)].append(p)
 
     coord_ok = coord_n = 0
     cells = {"match": 0, "mismatch": 0, "missing": 0, "extra": 0}
@@ -77,11 +108,15 @@ def score(pred_rows: list[dict], gold_rows: list[dict], schema: LabSchema,
         "extra_numeric": 0, "extra_censored": 0, "extra_text": 0,
     }
     mismatches = []
-    for k in matched:
-        g, p = gold[k], pred[k]
+    magnitude = 0
+    matched_pairs = 0
+    duplicate_keys = []
+
+    def compare(g, p):
+        nonlocal coord_ok, coord_n, magnitude
         try:
             glat, glon = float(g.get("Latitude")), float(g.get("Longitude"))
-            if p.get("Latitude") is not None:
+            if p.get("Latitude") not in (None, ""):
                 coord_n += 1
                 if abs(glat - float(p["Latitude"])) <= 1e-3 and abs(glon - float(p["Longitude"])) <= 1e-3:
                     coord_ok += 1
@@ -113,15 +148,42 @@ def score(pred_rows: list[dict], gold_rows: list[dict], schema: LabSchema,
                 kind = gv[0] if gv[0] == pv[0] else "txt"
                 by_kind[f"{KIND_LABEL[kind]}_mismatch"] += 1
                 mismatches.append((g["Sample Name"], comp, g.get(comp), p.get(comp)))
+                if gv[0] == pv[0] == "num" and gv[1] and pv[1] and (
+                        abs(pv[1] / gv[1]) >= 100 or abs(pv[1] / gv[1]) <= 0.01):
+                    magnitude += 1
+
+    for k, grows in gold.items():
+        prows = pred.get(k, [])
+        if len(grows) > 1 or len(prows) > 1:
+            duplicate_keys.append(str(grows[0].get("Sample Name")))
+        n = min(len(grows), len(prows))
+        matched_pairs += n
+        for i in range(n):
+            compare(grows[i], prows[i])
+
+    unmatched_gold = []
+    for k, grows in gold.items():
+        short = len(grows) - len(pred.get(k, []))
+        if short > 0:
+            unmatched_gold.extend(g["Sample Name"] for g in grows[-short:])
+    unmatched_pred = []
+    for k, prows in pred.items():
+        short = len(prows) - len(gold.get(k, []))
+        if short > 0:
+            unmatched_pred.extend(p["Sample Name"] for p in prows[-short:])
 
     compared = cells["match"] + cells["mismatch"]
+    strict_den = compared + cells["missing"]
     return {
-        "gold_rows": len(gold), "pred_rows": len(pred), "matched_rows": len(matched),
-        "row_recall": len(matched) / max(len(gold), 1),
+        "gold_rows": len(gold_rows), "pred_rows": len(pred_rows), "matched_rows": matched_pairs,
+        "row_recall": matched_pairs / max(len(gold_rows), 1),
         "coord_accuracy": coord_ok / coord_n if coord_n else None, "coords_compared": coord_n,
         "cells": cells, "cell_breakdown": by_kind, "value_accuracy": cells["match"] / compared if compared else None,
-        "cell_coverage": compared / max(compared + cells["missing"], 1),
-        "unmatched_gold": sorted(g["Sample Name"] for k, g in gold.items() if k not in pred),
-        "unmatched_pred": sorted(p["Sample Name"] for k, p in pred.items() if k not in gold),
+        "strict_accuracy": cells["match"] / strict_den if strict_den else None,
+        "cell_coverage": compared / max(strict_den, 1),
+        "magnitude_mismatches": magnitude,
+        "duplicate_keys": sorted(set(duplicate_keys)),
+        "unmatched_gold": unmatched_gold,
+        "unmatched_pred": unmatched_pred,
         "mismatches": mismatches,
     }

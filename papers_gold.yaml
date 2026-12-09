@@ -1,0 +1,64 @@
+# Accuracy benchmark: papers the lab already hand-extracted (gold), with the paper on disk.
+# python -m pfas_scraper run papers_gold.yaml --out output_gold --cache extractions_gold
+# python -m pfas_scraper score papers_gold.yaml --out output_gold
+root: "data_src/Data + Data Sources"
+database: "Global PFAS Database.xlsx"
+
+papers:
+  - id: Bai_and_Son_2021
+    article: Bai_and_Son_2021
+    region: North America - USA (Nevada)
+    main: "North America/PFAS in surface waters and sediments from two urban watersheds in Nevada USA_Bai and Son 2021.pdf"
+    si: ["North America/PFAS in surface waters and sediments from two urban watersheds in Nevada USA_Bai and Son 2021.docx"]
+    gold: "Bai_and_Son_2021.xlsx"
+
+  - id: Sharma_et_al_2016
+    article: Sharma_et_al_2016
+    region: Asia - India (Ganges)
+    main: "Asia/PFAS in river and ground_drinking water of the Ganges River basin_India_Sharma et al 2016.pdf"
+    si: []
+    gold: "Sharma_et_al_2016_Ganges_River.xlsx"
+    gold_zero_is_nd: true
+
+  - id: Breitmeyer_et_al_2023
+    article: Breitmeyer_et_al_2023
+    region: North America - USA (Pennsylvania)
+    main: "North America/PFAS in Pennsylvania Surface waters_Breitmeyer et al 2023.pdf"
+    si: ["North America/PFAS in Pennsylvania Surface waters_Breitmeyer et al 2023.xlsx"]
+    gold: "Breitmeyer_et_al_2023_Pennsylvania.xlsx"
+
+  - id: Petre_et_al_2022
+    article: Petre_et_al_2022
+    region: North America - USA (North Carolina, Cape Fear)
+    main: "North America/PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.pdf"
+    si: ["North America/PFAS in river discharge_PFAS manufacturing plant in Cape Fear_Petre et al 2022.xlsx"]
+    gold: "Petre_et_al_2022_North_Carolina.xlsx"
+    gold_zero_is_nd: true   # SI footnote: Non Detect "ND" = 0
+
+  - id: Camacho_et_al_2024
+    article: Camacho_et_al_2024
+    region: Asia - Japan (Okinawa)
+    main: "Asia/PFAS surveillance within a highly militarized island_Okinawa Japan_Camacho 2024.pdf"
+    si: []
+    gold: "Camacho_et_al_2025_Okinawa_Japan.xlsx"
+
+  - id: Zhang_et_al_2016
+    article: Zhang_et_al_2016
+    region: North America - USA (Rhode Island, New York)
+    main: "North America/source-attribution-of-poly-and-perfluoroalkyl-substances-(pfass)-in-surface-waters-from-rhode-island-and-the-new-york.pdf"
+    si: []
+    gold: "Zhang_et_al_2016_RI_NY.xlsx"
+
+  - id: da_Silva_et_al_2022
+    article: da_Silva_et_al_2022
+    region: North America - USA (Pensacola, Florida)
+    main: "North America/Survey of PFAS in surface water collected in Pensacola Florida_Silva et al 2022.pdf"
+    si: []
+    gold: "da_Silva_et_al_2022 Pensacola, Florida.xlsx"
+
+  - id: Ahrens_et_al_2023
+    article: Ahrens_et_al_2023
+    region: Arctic - Norway (Svalbard)
+    main: "Arctic/Environmental Distribution of PFAS on Svalbard_Arctic_Ahrens et al 2023.pdf"
+    si: []
+    gold: "Ahrens_et_al_2023_Arctic.xlsx"

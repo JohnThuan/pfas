@@ -44,9 +44,28 @@ def norm_unit(u: str | None) -> tuple[str | None, float | None]:
     return None, None
 
 
+def _decimal_comma(v: str) -> tuple[str, str | None]:
+    """'0,078' (European decimal) -> '0.078'; '1,234' (thousands) -> '1234'.
+    '12,345.6' keeps the comma as a thousands separator. A lone ',ddd' after a
+    non-zero integer is genuinely ambiguous and is refused."""
+    core = v.lstrip("<≤ ")
+    if "," not in core or "." in core:
+        return v.replace(",", ""), None
+    if re.fullmatch(r"\d{1,3}(,\d{3})+", core) and not core.startswith("0,"):
+        if re.fullmatch(r"\d{1,3},\d{3}", core):
+            return v, f"ambiguous comma in '{v}' (decimal or thousands?)"
+        return v.replace(",", ""), None
+    if re.fullmatch(r"\d+,\d+", core):
+        return v.replace(",", "."), None
+    return v.replace(",", ""), None
+
+
 def norm_value(raw: str, factor: float) -> tuple[object, str | None]:
     """Return (value for the CSV, problem or None)."""
-    v = str(raw).strip().replace(",", "").replace("−", "-")
+    v = str(raw).strip().replace("−", "-")
+    v, comma_err = _decimal_comma(v)
+    if comma_err:
+        return None, comma_err
     if v in ("", "-", "—", "–", "/", "NA", "n.a.", "N/A"):
         return None, None
     if _ND.match(v):
@@ -60,11 +79,11 @@ def norm_value(raw: str, factor: float) -> tuple[object, str | None]:
 
 
 def _fmt(x: float) -> str:
-    return f"{x:.6g}"
+    return f"{x:.10g}"
 
 
 def _fmt_num(x: float):
-    r = float(f"{x:.6g}")
+    r = float(f"{x:.10g}")
     return int(r) if r.is_integer() and abs(r) < 1e15 else r
 
 
@@ -177,6 +196,11 @@ def _skey(name: str) -> str:
     return re.sub(r"[\s_\-()\[\]]+", "", str(name)).upper()
 
 
+# the model admitting it skipped cells: a detected-only subset biases any model trained on it
+_OMITTED = re.compile(r"\b(omitted|for brevity|not (all )?(transcribed|recorded|extracted)|truncated|"
+                      r"remaining (rows|samples|values) (were|are) not)\b", re.I)
+
+
 # ---------- main ----------
 def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
     """Join sites + measurements into template rows.
@@ -251,9 +275,6 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
                            "issue": f"duplicate {comp}: kept {row[comp]!r}, saw {val!r}", "source": m.get("source")})
             continue
         row[comp] = val
-        if isinstance(val, (int, float)) and unit == "ng/L" and val > 50_000:
-            issues.append({"level": "warn", "sample": site["name"],
-                           "issue": f"{comp}={val} ng/L is extremely high; check units", "source": m.get("source")})
         prov.append({"Sample Name": site["name"], "Sample Type": stype, "Compound": comp,
                      "Value": val, "Raw compound": m["compound"], "Raw value": m["value"],
                      "Raw unit": m.get("unit"), "Source": m.get("source")})
@@ -263,6 +284,21 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
                        "issue": f"compound '{c}' is not in the lab's 56-compound list; skipped", "source": None})
     for f in extraction.get("flags", []):
         issues.append({"level": "review", "sample": "*", "issue": f, "source": "model flag"})
+        if _OMITTED.search(str(f)):
+            issues.append({"level": "error", "sample": "*", "source": "extract",
+                           "issue": "INCOMPLETE_EXTRACTION: the model says it left table cells out "
+                                    f"(\"{str(f)[:120]}\"); re-extract before use"})
+    origin = (paper.get("data_origin") or "").lower()
+    compiled_hint = any(re.search(r"compiled|studies published|previously published|from the literature|"
+                                  r"literature data|from other studies|cited studies", str(f), re.I)
+                        for f in extraction.get("flags", []))
+    if origin in ("compiled", "modelled"):
+        issues.append({"level": "error", "sample": "*", "source": "extract",
+                       "issue": f"SECONDARY_DATA: paper reports {origin} values, not its own samples; "
+                                "ingesting would duplicate the original studies"})
+    elif not origin and compiled_hint:
+        issues.append({"level": "error", "sample": "*", "source": "extract",
+                       "issue": "SECONDARY_DATA: model flags say these values come from other published studies"})
 
     out_rows = []
     for row in rows.values():
@@ -279,6 +315,10 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
         if comp is None:
             continue
         unit, factor = norm_unit(l.get("unit"))
+        if comp in lods and lods[comp]["Units"] != unit:
+            issues.append({"level": "warn", "sample": "*", "source": l.get("source"),
+                           "issue": f"two LOD tables for {comp} in different units; kept the first"})
+            continue
         rec = lods.setdefault(comp, {"Compound": comp, "LOD_Limit of Detection": None,
                                      "LOQ_Limit of Quantification": None, "Units": unit,
                                      "Sample Type": norm_sample_type(l.get("sample_type")), "Source": l.get("source")})
@@ -294,5 +334,12 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
         "country": paper.get("country"), "state": paper.get("state_or_region"),
         "sample_years": paper.get("sampling_period_text"),
     }
+    from .qc import qc_records
+    pub_year = paper.get("year")
+    try:
+        pub_year = int(pub_year) if pub_year not in (None, "") else None
+    except (TypeError, ValueError):
+        pub_year = None
+    issues.extend(qc_records(out_rows, schema.compounds, prov, lod_rows, pub_year))
     return {"rows": out_rows, "provenance": prov, "issues": issues, "sites": site_list,
             "lods": lod_rows, "overview": overview}

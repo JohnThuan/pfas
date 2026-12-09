@@ -10,6 +10,7 @@ Supported inputs: .pdf (pdftotext -layout keeps table columns aligned),
 from __future__ import annotations
 
 import csv
+import html
 import io
 import re
 import shutil
@@ -35,6 +36,7 @@ class Paper:
     main: Path
     si: list[Path] = field(default_factory=list)
     chunks: list[Chunk] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)   # SI files that could not be read, with reason
 
 
 def _pdf_pages(path: Path) -> list[str]:
@@ -72,6 +74,8 @@ def _docx_sections(path: Path, max_chars: int = 6000) -> list[str]:
 
 
 def _xlsx_sheets(path: Path) -> list[str]:
+    if path.suffix.lower() == ".xls":
+        return _xls_sheets(path)
     import openpyxl
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
     out = []
@@ -85,6 +89,32 @@ def _xlsx_sheets(path: Path) -> list[str]:
     return out
 
 
+def _xls_sheets(path: Path) -> list[str]:
+    import xlrd  # legacy .xls; openpyxl only reads .xlsx
+    wb = xlrd.open_workbook(str(path))
+    out = []
+    for ws in wb.sheets():
+        s = io.StringIO()
+        w = csv.writer(s)
+        for i in range(ws.nrows):
+            row = ws.row_values(i)
+            if any(c not in ("", None) for c in row):
+                w.writerow(row)
+        out.append(f"[sheet: {ws.name}]\n{s.getvalue()}")
+    return out
+
+
+def _xml_text(raw: str) -> list[str]:
+    """Elsevier (ce:para, entry/row) and JATS from Europe PMC (p, td/th/tr). Table cells
+    become tab-separated so columns survive."""
+    raw = re.sub(r"<(ref-list|back)\b.*?</\1>", "", raw, flags=re.S)
+    raw = re.sub(r"<(ce:)?(para|p|section-title|title|label|caption|entry|row|tr)\b[^>]*>", "\n", raw)
+    raw = re.sub(r"</(ce:)?(entry|td|th)>", "\t", raw)
+    txt = html.unescape(re.sub(r"<[^>]+>", "", raw))
+    txt = re.sub(r"\n\s*\n+", "\n", txt)
+    return [txt[i:i + 8000] for i in range(0, len(txt), 8000)]
+
+
 def load_file(path: Path, source: str) -> list[Chunk]:
     ext = path.suffix.lower()
     if ext == ".pdf":
@@ -92,14 +122,10 @@ def load_file(path: Path, source: str) -> list[Chunk]:
     elif ext in (".docx", ".doc"):
         parts = _docx_sections(path)
     elif ext in (".xlsx", ".xls", ".csv"):
-        parts = _xlsx_sheets(path) if ext != ".csv" else [path.read_text()]
-    elif ext == ".xml":   # Elsevier TDM full text
-        raw = path.read_text(encoding="utf-8", errors="ignore")
-        raw = re.sub(r"<(ce:)?(para|section-title|label|caption|entry|row)\b[^>]*>", "\n", raw)
-        raw = re.sub(r"</(ce:)?entry>", "\t", raw)
-        txt = re.sub(r"<[^>]+>", "", raw)
-        txt = re.sub(r"\n\s*\n+", "\n", txt)
-        parts = [txt[i:i + 8000] for i in range(0, len(txt), 8000)]
+        parts = (_xlsx_sheets(path) if ext != ".csv"
+                 else [f"[sheet: {path.stem}]\n{path.read_text(encoding='utf-8', errors='replace')}"])
+    elif ext == ".xml":   # Elsevier TDM or Europe PMC (JATS) full text
+        parts = _xml_text(path.read_text(encoding="utf-8", errors="ignore"))
     else:
         raise ValueError(f"unsupported file type: {path}")
     return [Chunk(source, i + 1, t) for i, t in enumerate(parts) if t.strip()]

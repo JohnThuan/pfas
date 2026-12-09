@@ -21,11 +21,33 @@ wherever it lives.
 
 ```bash
 pip install -r requirements.txt          # also needs pdftotext (poppler) + pandoc, or falls back to pdfplumber/python-docx
-export ANTHROPIC_API_KEY=sk-ant-...       # Windows: setx ANTHROPIC_API_KEY sk-ant-...
+cp .env.example .env                      # fill in ANTHROPIC_API_KEY, PFAS_CONTACT_EMAIL, ELSEVIER_API_KEY (never committed)
+python -m pfas_scraper doctor             # shows which keys are set, never prints them
 python -m pfas_scraper run papers.yaml    # live extraction with Claude
 python -m pfas_scraper score papers.yaml  # compare to the lab's hand-extracted xlsx files
 python -m pytest -q tests
 ```
+
+### Fully automated: search -> download -> extract -> QC -> global dataset
+
+```bash
+python -m pfas_scraper pipeline --work pipeline --rounds 40 --max-papers 25
+```
+
+Searches OpenAlex (~3,500 PFAS water/sediment papers since 2010), screens out reviews, treatment, sensor and
+human-exposure papers, downloads paper + SI legally (Unpaywall, publisher page, Europe PMC, Elsevier TDM API),
+extracts, checks, and writes `pipeline/dataset/GLOBAL_PFAS_long.csv` / `_wide.csv` + `dataset_card.json`.
+Safe to rerun: DOIs (and preprint/journal duplicates by title) already processed are never fetched or paid for
+again. Run it from the UMass network/VPN so the Elsevier key also covers subscribed journals.
+
+### Accuracy benchmark against the lab's hand extractions
+
+```bash
+python -m pfas_scraper run papers_gold.yaml --out output_gold --cache extractions_gold
+python -m pfas_scraper score papers_gold.yaml --out output_gold --fail-under 0.98
+```
+
+`tests/test_gold.py` replays these runs (free) and fails if any paper drops below 98% value accuracy.
 
 ### Let it find papers itself (OpenAlex → Unpaywall → publisher page → Elsevier API)
 
@@ -84,25 +106,28 @@ the lab already hand-extracted) so it gets scored.
   or alias to the sheet and the scraper picks it up.
 - **Summary stats are never used as site data.** Papers that only report min/max/mean get their sites and
   coordinates saved plus a flag to contact the authors.
+- **Every number is grounded.** Each extracted value and decimal coordinate must occur in the paper text
+  (`verify.py`); values that don't (figure reading, geocoding, invention) are flagged and kept out of the dataset.
+- **Deterministic QC** (`qc.py`): unit/matrix mismatches, impossible or implausible values, values far below
+  the LOD, null-island coordinates, blanks and summary rows, compiled data from other studies.
+- **Big spreadsheets are read by code, not transcribed.** For SI sheets the model returns a short table map
+  (sample, date, coordinate and compound columns) and `tables.py` copies every cell, so a 20,000-cell sheet
+  fits in one call and cannot be mis-typed. Non-detects are recorded compactly and never dropped.
+- **Research readiness** (`audit`): each paper is READY, LIMITED or BLOCKED with reasons; `build` only uses
+  READY/LIMITED papers and drops flagged rows.
 
-## v0 demo results (5 papers)
+## Accuracy vs. the lab's hand extractions
 
-| paper | sites (with coords) | per-site values | notes |
-|---|---|---|---|
-| Bai & Son 2021, Nevada (validation) | 39 (39) | 663 | **39/39 rows, 663/663 values, 100% coords vs. lab hand-extraction** |
-| Meng 2021, Bohai Sea, China | 73 (73) | 0 | values only in map figures; river sites are sediment/soil, no river water |
-| Lee 2020, Asan Lake, Korea | 24 (0) | 0 | summary stats only; sites only on a map |
-| Nairobi River 2022, Kenya | 8 (8) | 0 | only ΣPFAS per site in text |
-| Sharma 2016, Ganges, India | 14 (0) | 0 | data is in an SI file we don't have; lab's version came from the SI |
-
-**Caveat:** the demo extractions in `extractions/` were produced in a Claude chat session using the exact
-prompt and inputs this pipeline generates (`_meta.backend = "in-session"`), because no API key was
-available that night. Run `--backend anthropic` to reproduce them live; Bai & Son is the easy case (clean
-tables), so the next step is scoring on harder gold pairs.
+| paper | result |
+|---|---|
+| Petre 2022, Cape Fear NC (14 SI sheets) | 560/560 rows, 10,839/10,839 values exact; 66 extra values the hand extraction missed |
+| Bai & Son 2021, Nevada (earlier API run) | 171/171 detected values exact, but 495 non-detects skipped: now blocked as INCOMPLETE, fixed in the prompt |
+| Sharma 2016, Petre 2022 without SI | no values invented; flagged that the data lives in the SI |
+| Bai & Son with every value shifted +7% | caught by both scoring and grounding, paper BLOCKED |
 
 ## Next steps
 
-1. Get the SI files for papers like Sharma 2016 and Camacho 2025 and score them against the lab's existing sheets.
-2. Build a ~20-paper gold set (tuning / held-out split) to measure accuracy on messy tables.
-3. Second-model cross-check: run two models, flag cells where they disagree for human review.
-4. Auto-discover papers + open-access SI from the TO DO sheet DOIs (OpenAlex/Unpaywall).
+1. Run the 8-paper gold benchmark live (`papers_gold.yaml`) with the new prompt.
+2. Get the SI files for Camacho 2024, Zhang 2016, da Silva 2022 and Ahrens 2023 to complete the gold set.
+3. Look up coordinates from USGS station IDs when a paper names gauges but prints no lat/lon.
+4. Import large public datasets (EPA UCMR 5, Water Quality Portal, NORMAN, EEA Waterbase).

@@ -14,20 +14,23 @@ import argparse
 import csv
 import os
 import json
+import re
 import sys
 import time
 from pathlib import Path
 
 import yaml
 
-from .audit import audit_output
+from .audit import audit_output, collect_qc
 from .env import load_dotenv, preflight_status
 from .extract import SYSTEM_PROMPT, build_user_message, get_backend
 from .ingest import load_paper
 from .normalize import to_rows
 from .schema import load_schema
+from .tables import expand
 from .triage import triage
 from .validate import load_gold, score
+from .verify import ground
 
 
 def _load_cfg(path: Path) -> dict:
@@ -56,7 +59,7 @@ def cmd_run(args):
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     cache = Path(args.cache); cache.mkdir(parents=True, exist_ok=True)
     backend = get_backend(args.backend, cache, args.model)
-    summary, overview, combined = [], [], []
+    summary, overview, combined, needs_si = [], [], [], []
     for p in cfg["papers"]:
         if args.paper and p["id"] != args.paper:
             continue
@@ -65,6 +68,13 @@ def cmd_run(args):
         try:
             paper = load_paper(p["id"], p["main"], p["si"])
             tri = triage(paper, schema)
+            if (getattr(args, "skip_missing_si", False) and args.backend != "cache" and not cached.exists()
+                    and any(f.startswith("NO_SI_PROVIDED") for f in tri.flags)):
+                # per-site tables are almost always in the SI; extracting the main text alone
+                # costs a call and yields summary statistics we would refuse anyway
+                print(f"[needs SI] {p['id']}: skipped extraction, SI cited but not downloaded", file=sys.stderr)
+                needs_si.append({"paper": p["id"], "doi": p.get("doi", ""), "reason": tri.flags[0]})
+                continue
             if args.backend != "cache" and args.resume and cached.exists():
                 ext = json.loads(cached.read_text(encoding="utf-8"))   # already paid for: reuse
             else:
@@ -80,7 +90,21 @@ def cmd_run(args):
             continue
         if args.backend != "cache" and not (args.resume and cached.exists()):
             cached.write_text(json.dumps(ext, indent=1, ensure_ascii=False), encoding="utf-8")
+        ext, table_issues = expand(ext, paper.chunks, schema)
         res = to_rows(ext, schema, p.get("article", p["id"]))
+        res["issues"] += table_issues
+        grounding = ground(ext, paper.chunks)
+        for pr in res["provenance"]:
+            pr["Grounded"] = grounding["values"].get((pr["Sample Name"], pr["Raw compound"], str(pr["Raw value"])))
+            if pr["Grounded"] is None:   # site name was normalized during the join
+                pr["Grounded"] = next((v for (s, c, raw), v in grounding["values"].items()
+                                       if c == pr["Raw compound"] and raw == str(pr["Raw value"])), "n/a")
+        for s in res["sites"]:
+            s["Coords grounded"] = grounding["coords"].get(s["Sample Name"], "n/a")
+        res["issues"] += grounding["issues"]
+        for name in getattr(paper, "skipped", []):
+            res["issues"].insert(0, {"level": "review", "sample": "*", "source": "ingest",
+                                     "issue": f"SI file could not be read: {name}"})
         for f in tri.flags:
             res["issues"].insert(0, {"level": "review", "sample": "*", "issue": f, "source": "triage"})
         if ext.get("_meta", {}).get("stop_reason") == "max_tokens":
@@ -107,6 +131,9 @@ def cmd_run(args):
                    rows=len(res["rows"]),
                    rows_with_coords=n_coords, values=n_vals,
                    review_items=sum(1 for i in res["issues"] if i["level"] in ("review", "error")),
+                   grounding_rate=grounding["summary"]["grounding_rate"],
+                   values_not_found=grounding["summary"]["values_not_found"],
+                   coords_not_found=grounding["summary"]["coords_not_found"],
                    input_tokens=meta.get("input_tokens"), output_tokens=meta.get("output_tokens"),
                    backend=meta.get("backend", args.backend), seconds=round(time.time() - t0, 1))
         summary.append(row)
@@ -133,7 +160,11 @@ def cmd_run(args):
         print(f"[ok] {p['id']}: {n_sites} sites ({n_site_coords} with coords), {row['rows']} rows ({n_coords} with coords), {n_vals} values, "
               f"{row['review_items']} items to review -> {out / (stem + '.csv')}")
     if summary:
-        _write_csv(out / "run_summary.csv", summary, list(summary[0].keys()))
+        cols = list(dict.fromkeys(k for r in summary for k in r))   # failed rows carry fewer keys
+        _write_csv(out / "run_summary.csv", summary, cols)
+    if needs_si:
+        _write_csv(out / "needs_si.csv", needs_si, ["paper", "doi", "reason"])
+        print(f"{len(needs_si)} paper(s) need their SI before extraction -> {out / 'needs_si.csv'}")
     if overview:
         _write_csv(out / "data_overview.csv", overview, list(overview[0].keys()))
     if combined:   # every paper stacked, same template columns: paste straight into the database
@@ -148,7 +179,7 @@ def cmd_prompt(args):
     tri = triage(load_paper(p["id"], p["main"], p["si"]), schema)
     msg = build_user_message(p["id"], tri.keep)
     if args.out:
-        Path(args.out).write_text(f"### SYSTEM\n{SYSTEM_PROMPT}\n\n### USER\n{msg}")
+        Path(args.out).write_text(f"### SYSTEM\n{SYSTEM_PROMPT}\n\n### USER\n{msg}", encoding="utf-8")
         print(f"wrote {len(msg):,} chars (~{len(msg)//4:,} tokens) to {args.out}; flags={tri.flags}")
     else:
         print(msg)
@@ -173,15 +204,30 @@ def cmd_score(args):
         c = r["cells"]
         b = r["cell_breakdown"]
         va = "n/a" if r["value_accuracy"] is None else f"{r['value_accuracy']:.1%}"
+        strict = "n/a" if r.get("strict_accuracy") is None else f"{r['strict_accuracy']:.1%}"
         print(f"== {p['id']}: rows {r['matched_rows']}/{r['gold_rows']} matched | "
               f"coords {r['coord_accuracy']} | values {c['match']}/{c['match'] + c['mismatch']} "
-              f"({va}) | missing {c['missing']} extra {c['extra']}")
+              f"({va} of compared, {strict} including omitted) | "
+              f"missing {c['missing']} extra {c['extra']} | unit-scale mismatches {r.get('magnitude_mismatches', 0)}")
         print(f"   missing breakdown: numeric={b['missing_numeric']} censored={b['missing_censored']} text={b['missing_text']}")
         for m in r["mismatches"][:15]:
             print("   mismatch", m)
         if r["unmatched_gold"]:
             print("   gold rows not found:", r["unmatched_gold"][:20])
     (out / "validation.json").write_text(json.dumps(results, indent=1, default=str))
+    if not results:
+        sys.exit(f"no scored papers: no *_PFASDATA.csv in {out} for papers with a gold file")
+    tot = {k: sum(r["cells"][k] for r in results.values()) for k in ("match", "mismatch", "missing")}
+    compared = tot["match"] + tot["mismatch"]
+    if compared:
+        print(f"\nOVERALL {len(results)} papers: {tot['match']}/{compared} values correct "
+              f"({tot['match'] / compared:.1%}), {tot['missing']} gold cells not extracted, "
+              f"{sum(r.get('magnitude_mismatches', 0) for r in results.values())} unit-scale errors")
+    if args.fail_under is not None:
+        bad = [k for k, r in results.items()
+               if r["value_accuracy"] is not None and r["value_accuracy"] < args.fail_under]
+        if bad:
+            sys.exit(f"below {args.fail_under:.0%} value accuracy: {', '.join(bad)}")
 
 
 def cmd_audit(args):
@@ -191,6 +237,10 @@ def cmd_audit(args):
         sys.exit(f"no per-paper *_PFASDATA.csv files found in {args.out}")
     dest = Path(args.out) / "research_readiness.csv"
     _write_csv(dest, rows, list(rows[0].keys()))
+    findings = collect_qc(Path(args.out), schema)
+    fq = Path(args.out) / "qc_findings.csv"
+    _write_csv(fq, findings, ["paper", "level", "sample", "issue", "source"])
+    print(f"qc findings: {len(findings)} -> {fq}")
     counts = {}
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
@@ -242,6 +292,128 @@ def cmd_fetch(args):
           f"next:     python -m pfas_scraper run {out / 'papers_auto.yaml'}")
 
 
+def cmd_discover(args):
+    from .discover import DEFAULT_QUERY, Discoverer, write_candidates
+    rows = Discoverer().search(args.query or DEFAULT_QUERY, years=(args.year_from, args.year_to),
+                               oa_only=args.oa_only, limit=args.limit)
+    dest = Path(args.out)
+    write_candidates(rows, dest)
+    counts = {}
+    for r in rows:
+        counts[r["decision"]] = counts.get(r["decision"], 0) + 1
+    print(f"{len(rows)} candidates: {counts} -> {dest}")
+
+
+def _schema_for(args):
+    return load_schema(Path(args.database)) if getattr(args, "database", None) else load_schema()
+
+
+def cmd_build(args):
+    from .build import build
+    card = build([Path(o) for o in args.out], _schema_for(args), Path(args.dest),
+                 statuses=tuple(args.statuses), require_coords=not args.allow_no_coords,
+                 require_year=not args.allow_no_year)
+    print(json.dumps({k: card[k] for k in ("papers_seen", "papers_by_status", "papers_contributing", "samples",
+                                           "measurements", "detected_measurements", "excluded_rows",
+                                           "excluded_by_reason")}, indent=1))
+    print(f"dataset -> {Path(args.dest) / 'GLOBAL_PFAS_long.csv'} (and _wide.csv, dataset_card.json)")
+
+
+def _title_key(title) -> str | None:
+    t = re.sub(r"[^a-z0-9]+", "", str(title or "").lower())
+    return t if len(t) >= 30 else None
+
+
+def cmd_pipeline(args):
+    """discover -> screen -> fetch -> extract -> QC/grounding -> audit -> global dataset.
+
+    Safe to rerun on a schedule: DOIs already fetched in an earlier batch are never
+    fetched or paid for again, and a batch that crashed mid-way is picked up next time."""
+    import argparse as _ap
+    from .build import build
+    from .discover import DEFAULT_QUERY, Discoverer, write_candidates
+    from .fetch import Fetcher, load_todo, write_manifest
+
+    work = Path(args.work)
+    batches = work / "batches"
+    batches.mkdir(parents=True, exist_ok=True)
+    seen: set[str] = set()
+    seen_titles: set[str] = set()   # preprint and journal version of one paper have different DOIs
+    for man in batches.glob("*/fetched/fetch_manifest.csv"):
+        with man.open(encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                seen.add(r["doi"].lower())
+                if _title_key(r.get("title")):
+                    seen_titles.add(_title_key(r.get("title")))
+
+    # 1-2) discover + screen
+    cands: list[dict] = []
+    if args.todo:
+        cands += [{**t, "decision": "include", "reason": "lab TO DO list", "has_pmcid": False, "oa_status": ""}
+                  for t in load_todo(Path(args.todo), regions=args.regions)]
+    if not args.no_discover:
+        found = Discoverer().search(args.query or DEFAULT_QUERY, years=(args.year_from, args.year_to),
+                                    oa_only=args.oa_only, limit=args.discover_limit)
+        write_candidates(found, work / "candidates.csv")
+        cands += found
+    wanted = {"include", "maybe"} if args.include_maybe else {"include"}
+    queue, dup, dup_titles = [], set(), set()
+    for c in cands:
+        d, t = c["doi"].lower(), _title_key(c.get("title"))
+        if c["decision"] not in wanted or d in seen or d in dup or (t and (t in seen_titles or t in dup_titles)):
+            continue
+        dup.add(d)
+        if t:
+            dup_titles.add(t)
+        queue.append(c)
+    # open access with a PMCID first: those are the papers whose SI we can actually get
+    queue.sort(key=lambda c: (not c.get("has_pmcid"), c.get("oa_status") in ("", "closed")))
+    print(f"screen: {len(cands)} candidates, {len(seen)} already processed, {len(queue)} new; "
+          f"up to {args.rounds} x {args.max_papers} this run")
+
+    can_extract = args.backend == "cache" or bool(os.environ.get("ANTHROPIC_API_KEY"))
+    for rnd in range(args.rounds):
+        picked = queue[rnd * args.max_papers:(rnd + 1) * args.max_papers]
+        # 3) fetch into a new batch
+        if picked:
+            batch = batches / f"{time.strftime('%Y%m%d-%H%M%S')}-r{rnd + 1}"
+            fdir = batch / "fetched"
+            fetcher = Fetcher(fdir, delay=args.delay)
+            results = []
+            for i, it in enumerate(picked, 1):
+                r = fetcher.fetch(it)
+                results.append(r)
+                write_manifest(results, fdir)
+                print(f"[round {rnd + 1} fetch {i}/{len(picked)}] {r.status:9s} {r.paper_id or r.doi} "
+                      f"si={len(r.si_paths)}")
+
+        # 4) extract every batch that has not been extracted yet (including crashed ones)
+        for batch in sorted(batches.iterdir()):
+            cfg = batch / "fetched" / "papers_auto.yaml"
+            if not cfg.exists() or (batch / "output" / "run_summary.csv").exists():
+                continue
+            if not can_extract:
+                print(f"[wait] {batch.name}: fetched, not extracted (set ANTHROPIC_API_KEY)")
+                continue
+            print(f"\n== extracting {batch.name}")
+            cmd_run(_ap.Namespace(config=str(cfg), backend=args.backend, model=args.model, paper=None, resume=True,
+                                  out=str(batch / "output"), cache=str(batch / "extractions"),
+                                  skip_missing_si=not args.extract_without_si))
+        if not picked:
+            break
+
+    # 5-6) audit + global dataset over every batch (plus older output folders if given)
+    outs = [b / "output" for b in sorted(batches.iterdir()) if (b / "output").exists()]
+    outs += [Path(o) for o in (args.also or [])]
+    if not outs:
+        print("nothing extracted yet")
+        return
+    card = build(outs, _schema_for(args), work / "dataset")
+    print(f"\ndataset: {card['samples']} samples, {card['measurements']} measurements "
+          f"({card['detected_measurements']} detected) from {card['papers_contributing']} papers; "
+          f"{card['excluded_rows']} rows excluded -> {work / 'dataset'}")
+
+
 def main(argv=None):
     load_dotenv()
     ap = argparse.ArgumentParser(prog="pfas_scraper")
@@ -259,10 +431,37 @@ def main(argv=None):
     r.add_argument("--model"); r.add_argument("--paper")
     r.add_argument("--resume", action="store_true", help="reuse saved extractions instead of calling the API again")
     r.add_argument("--out", default="output"); r.add_argument("--cache", default="extractions")
+    r.add_argument("--skip-missing-si", action="store_true",
+                   help="don't pay to extract papers that cite SI tables we failed to download")
     r.set_defaults(fn=cmd_run)
+    di = sub.add_parser("discover", help="OpenAlex search + screen, writes candidates.csv (no downloads)")
+    di.add_argument("--query"); di.add_argument("--year-from", type=int, default=2005)
+    di.add_argument("--year-to", type=int, default=2100); di.add_argument("--oa-only", action="store_true")
+    di.add_argument("--limit", type=int); di.add_argument("--out", default="candidates.csv")
+    di.set_defaults(fn=cmd_discover)
+    b = sub.add_parser("build", help="merge outputs into the global model-ready dataset")
+    b.add_argument("--out", nargs="+", default=["output"]); b.add_argument("--dest", default="dataset")
+    b.add_argument("--statuses", nargs="+", default=["READY", "LIMITED"])
+    b.add_argument("--allow-no-coords", action="store_true"); b.add_argument("--allow-no-year", action="store_true")
+    b.add_argument("--database"); b.set_defaults(fn=cmd_build)
+    pl = sub.add_parser("pipeline", help="discover -> fetch -> extract -> QC -> global dataset; safe to rerun")
+    pl.add_argument("--work", default="pipeline"); pl.add_argument("--max-papers", type=int, default=25)
+    pl.add_argument("--rounds", type=int, default=1, help="batches to fetch + extract in this run")
+    pl.add_argument("--query"); pl.add_argument("--year-from", type=int, default=2005)
+    pl.add_argument("--year-to", type=int, default=2100); pl.add_argument("--oa-only", action="store_true")
+    pl.add_argument("--discover-limit", type=int, help="cap OpenAlex results (default: all)")
+    pl.add_argument("--no-discover", action="store_true"); pl.add_argument("--include-maybe", action="store_true")
+    pl.add_argument("--todo", help="also queue the lab TO DO list from Global PFAS Database.xlsx")
+    pl.add_argument("--regions", nargs="*")
+    pl.add_argument("--backend", default="anthropic", choices=["anthropic", "cache"]); pl.add_argument("--model")
+    pl.add_argument("--extract-without-si", action="store_true")
+    pl.add_argument("--also", nargs="*", help="older output folders to include in the dataset")
+    pl.add_argument("--delay", type=float, default=1.0); pl.add_argument("--database")
+    pl.set_defaults(fn=cmd_pipeline)
     pr = sub.add_parser("prompt"); pr.add_argument("config"); pr.add_argument("--paper", required=True)
     pr.add_argument("--out"); pr.set_defaults(fn=cmd_prompt)
     s = sub.add_parser("score"); s.add_argument("config"); s.add_argument("--out", default="output")
+    s.add_argument("--fail-under", type=float, help="exit 1 if any paper's value accuracy is below this, e.g. 0.98")
     s.set_defaults(fn=cmd_score)
     au = sub.add_parser("audit", help="classify extracted outputs as READY/LIMITED/BLOCKED for model ingestion")
     au.add_argument("--out", default="output")

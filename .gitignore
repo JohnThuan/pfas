@@ -8,10 +8,3 @@ fetched*/
 __pycache__/
 .pytest_cache/
 *.pyc
-# lab outputs, paper text and local env
-output*/
-extractions/
-prompts/
-*.zip
-Data + Data Sources*/
-.venv/

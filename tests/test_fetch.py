@@ -8,6 +8,7 @@ import pytest
 import requests
 
 from pfas_scraper.fetch import Fetcher, find_links, load_todo, norm_doi, paper_id, write_manifest
+from pfas_scraper.fetch import FULLTEXT_XML
 from pfas_scraper.schema import DEFAULT_DB
 
 PDF = b"%PDF-1.4 fake pdf bytes"
@@ -126,6 +127,52 @@ def test_fetch_paywalled_elsevier_without_key(tmp_path):
     assert r.status == "blocked"
     joined = " ".join(r.notes)
     assert "ELSEVIER_API_KEY" in joined and "landing page HTTP 403" in joined
+
+
+def test_pmcid_normalizes_openalex_urls():
+    assert Fetcher.pmcid({"ids": {"pmcid": "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC6997942/"}}) == "PMC6997942"
+    assert Fetcher.pmcid({"ids": {"pmcid": "PMC12846284"}}) == "PMC12846284"
+    assert Fetcher.pmcid({"ids": {}}) is None
+
+
+def test_unzip_nested_mdpi_style(tmp_path):
+    inner = _zip({"Table S1.xlsx": b"sheet"})
+    outer = _zip({"toxics-s001.zip": inner, "figure.gif": b"gif"})
+    zpath = tmp_path / "outer.zip"
+    zpath.write_bytes(outer)
+    f = Fetcher(tmp_path, delay=0)
+    names = sorted(p.name for p in f._unzip(zpath))
+    assert any("Table S1.xlsx" in n for n in names)
+    assert not any(n.endswith(".gif") for n in names)
+
+
+def test_fetch_europepmc_when_landing_blocks(tmp_path):
+    doi = "10.3390/w11112316"
+    work = {"title": "PFAS groundwater", "publication_year": 2019,
+            "authorships": [{"author": {"display_name": "Wei Liu"}}],
+            "open_access": {"oa_status": "gold"},
+            "ids": {"pmcid": "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC6997942/"},
+            "primary_location": {"landing_page_url": "https://www.mdpi.com/1660-4601/19/11/2316"},
+            "best_oa_location": None, "locations": []}
+    inner = _zip({"si.docx": b"word"})
+    epmc_zip = _zip({"w-11-02316-s001.zip": inner})
+    epmc_xml = b"<article><body><sec><p>PFOS 1.2 ng/L</p></sec></body></article>"
+    routes = {
+        "https://api.openalex.org/works/": _resp("", 200, "application/json", json.dumps(work)),
+        "https://api.unpaywall.org/": _resp("", 200, "application/json", json.dumps({"best_oa_location": None})),
+        "https://www.mdpi.com/": _resp("", 403, "text/html", "blocked"),
+        "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC6997942/supplementaryFiles":
+            _resp("", 200, "application/zip", epmc_zip),
+        "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC6997942/fullTextXML":
+            _resp("", 200, "application/xml", epmc_xml),
+    }
+    f = Fetcher(tmp_path, email="lab@example.edu", session=FakeSession(routes), delay=0)
+    r = f.fetch({"doi": doi})
+    assert r.status == "ready", r.notes
+    assert any(n == "europepmc_fulltext.xml" for n in FULLTEXT_XML)
+    assert (tmp_path / r.paper_id / "europepmc_fulltext.xml").exists()
+    assert len(r.si_paths) >= 1
+    assert any("si.docx" in Path(p).name for p in r.si_paths)
 
 
 def test_html_instead_of_pdf_is_rejected(tmp_path):

@@ -9,7 +9,13 @@ import os
 from pathlib import Path
 
 
-KEYS = ("ANTHROPIC_API_KEY", "ELSEVIER_API_KEY", "PFAS_CONTACT_EMAIL")
+KEYS = (
+    "ANTHROPIC_API_KEY",
+    "ELSEVIER_API_KEY",
+    "ELSEVIER_INSTTOKEN",
+    "PFAS_CONTACT_EMAIL",
+    "OPENALEX_API_KEY",
+)
 
 
 def load_dotenv(path: str | Path = ".env") -> list[str]:

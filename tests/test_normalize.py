@@ -1,9 +1,10 @@
-from pfas_scraper.normalize import norm_unit, norm_value, parse_coord, parse_date, norm_sample_type, to_rows
 import pytest
 
+from pfas_scraper.normalize import norm_unit, norm_value, parse_coord, parse_date, norm_sample_type, to_rows
 from pfas_scraper.schema import DEFAULT_DB, load_schema
 
-needs_lab_db = pytest.mark.skipif(not DEFAULT_DB.exists(), reason="needs the lab's Global PFAS Database.xlsx (not in the repo)")
+needs_lab_db = pytest.mark.skipif(
+    not DEFAULT_DB.exists(), reason="needs the lab's Global PFAS Database.xlsx (not in the repo)")
 
 
 def test_values_and_units():
