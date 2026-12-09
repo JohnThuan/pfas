@@ -187,6 +187,49 @@ def cmd_prompt(args):
         print(msg)
 
 
+def cmd_batch_submit(args):
+    """Triage every paper not yet extracted and send them as ONE Message Batch (half price)."""
+    from .batch import pending_paper_ids, submit
+    cfg = _load_cfg(Path(args.config))
+    schema = load_schema(cfg["_root"] / cfg.get("database", "Global PFAS Database.xlsx"))
+    cache = Path(args.cache); cache.mkdir(parents=True, exist_ok=True)
+    waiting = pending_paper_ids(cache)
+    items, skipped = [], []
+    for p in cfg["papers"]:
+        if args.paper and p["id"] != args.paper:
+            continue
+        if (cache / f"{p['id']}.json").exists() or p["id"] in waiting:
+            skipped.append(f"{p['id']} (already extracted or in a batch)")
+            continue
+        try:
+            paper = load_paper(p["id"], p["main"], p["si"])
+        except FileNotFoundError as e:
+            skipped.append(f"{p['id']} ({e})")
+            continue
+        tri = triage(paper, schema)
+        if args.skip_missing_si and any(f.startswith("NO_SI_PROVIDED") for f in tri.flags):
+            skipped.append(f"{p['id']} (SI cited but not downloaded)")
+            continue
+        items.append((p["id"], tri.keep))
+    for s in skipped:
+        print("[skip]", s)
+    if not items:
+        print("nothing to send")
+        return
+    model = args.model or os.environ.get("PFAS_MODEL", "claude-sonnet-5-5")
+    max_tokens = int(os.environ.get("PFAS_MAX_TOKENS", "32000"))
+    bid = submit(items, cache, model, max_tokens)
+    print(f"submitted {len(items)} papers as batch {bid} (half price; results within 24 h, usually much sooner)\n"
+          f"next: python -m pfas_scraper batch-collect --cache {cache}")
+
+
+def cmd_batch_collect(args):
+    from .batch import collect
+    for line in collect(Path(args.cache)):
+        print(line)
+    print(f"then: python -m pfas_scraper run <config> --backend cache --cache {args.cache} --out <output folder>")
+
+
 def cmd_score(args):
     cfg = _load_cfg(Path(args.config))
     schema = load_schema(cfg["_root"] / cfg.get("database", "Global PFAS Database.xlsx"))
@@ -431,6 +474,12 @@ def main(argv=None):
     fe.add_argument("--search", help='OpenAlex search for new papers, e.g. "PFAS river surface water Vietnam"')
     fe.add_argument("--limit", type=int); fe.add_argument("--delay", type=float, default=1.0)
     fe.add_argument("--out", default="fetched"); fe.set_defaults(fn=cmd_fetch)
+    bs = sub.add_parser("batch-submit", help="send every not-yet-extracted paper as one Message Batch (half price)")
+    bs.add_argument("config"); bs.add_argument("--cache", default="extractions"); bs.add_argument("--model")
+    bs.add_argument("--paper"); bs.add_argument("--skip-missing-si", action="store_true")
+    bs.set_defaults(fn=cmd_batch_submit)
+    bc = sub.add_parser("batch-collect", help="save finished batch results into the cache folder")
+    bc.add_argument("--cache", default="extractions"); bc.set_defaults(fn=cmd_batch_collect)
     r = sub.add_parser("run"); r.add_argument("config")
     r.add_argument("--backend", default="anthropic", choices=["anthropic", "cache"])
     r.add_argument("--model"); r.add_argument("--paper")

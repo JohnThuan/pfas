@@ -160,6 +160,7 @@ class Discoverer:
                     "journal": journal,
                     "decision": decision, "reason": reason,
                     "continent": "", "country": "", "reference": title,
+                    "abstract": abstract,   # not written to candidates.csv; used by tools/rank_candidates.py
                 })
             cursor = j.get("meta", {}).get("next_cursor") if self.api_key else "page"
             if not j.get("results"):
