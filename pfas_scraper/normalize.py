@@ -85,6 +85,9 @@ def norm_value(raw: str, factor: float) -> tuple[object, str | None]:
         return None, comma_err
     if v in ("", "-", "—", "–", "/", "NA", "n.a.", "N/A"):
         return None, None
+    m = re.fullmatch(r"\(\s*(\d+(?:\.\d+)?)\s*\)", v)
+    if m:   # "(0.017)": papers use brackets for values between LOD and LOQ; a detected number, flagged in to_rows
+        v = m.group(1)
     if _ND.match(v):
         return ("ND" if v.lower().startswith(("nd", "n.d", "not", "bdl")) else v.replace(" ", "")), None
     m = _LT.match(v)
@@ -125,6 +128,22 @@ def nd_to_limit(marker: str, lod_rec: dict | None, unit: str | None) -> tuple[st
         note = None if i == 0 else f"written with the {'LOD' if want_loq else 'LOQ'} (no {'LOQ' if want_loq else 'LOD'} printed)"
         return f"<{_fmt(lim)}", note
     return "ND", "limit table has no value for this compound"
+
+
+def _iso_part(v):
+    """Isomer cell -> ('num', x), ('lt', limit), ('nd', None), or None when not reported."""
+    if v is None or str(v).strip() == "":
+        return None
+    s = str(v).strip()
+    m = re.fullmatch(r"<\s*(\d+(?:\.\d+)?)", s)
+    if m:
+        return ("lt", float(m.group(1)))
+    if _ND.match(s):
+        return ("nd", None)
+    try:
+        return ("num", float(s))
+    except ValueError:
+        return None
 
 
 def _fmt_num(x: float):
@@ -335,6 +354,7 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
     rows: dict[tuple, dict] = {}
     prov: list[dict] = []
     unknown_compounds: set[str] = set()
+    bracketed: dict[str, int] = defaultdict(int)
     extra_cols: list[str] = []   # protocol section 2: compounds not in the template, after Suspended Sediment
     for m in extraction.get("measurements", []):
         comp = schema.canonical_compound(m["compound"])
@@ -351,6 +371,8 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
                            "issue": f"unknown unit '{m.get('unit')}' for {m['compound']}", "source": m.get("source")})
             continue
         val, err = norm_value(m["value"], factor)
+        if not err and re.fullmatch(r"\(\s*[\d.]+\s*\)", str(m["value"]).strip()):
+            bracketed[comp] += 1
         if err:
             issues.append({"level": "error", "sample": m["sample_name"], "issue": err, "source": m.get("source")})
             continue
@@ -412,24 +434,57 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
         issues.append({"level": "error", "sample": "*", "source": "extract",
                        "issue": "SECONDARY_DATA: model flags say these values come from other published studies"})
 
-    # isomers (protocol section 2): linear + branched summed only when both are numbers for that sample
-    # and the paper gives no total; the isomer columns themselves stay as extra columns
+    # isomers (protocol section 2), when the paper gives no total; the isomer columns stay as extra columns:
+    #   both numbers -> sum;  one number, other censored -> the number (true total lies between it and
+    #   number + limit);  both "<limit" -> "<" sum of limits;  otherwise (an isomer missing, or bare ND) -> as below
+    lin_rx = re.compile(r"(?:l|lin|n)[-_ ](.+)|(.+?)\s*\((?:l|lin|linear)\)|linear\s+(.+)", re.I)
+    br_rx = re.compile(r"(?:br|b)[-_ ](.+)|(.+?)\s*\((?:br|branched)\)|branched\s+(.+)", re.I)
+    pairs: dict[str, dict] = defaultdict(dict)
+    for c in extra_cols:
+        for kind, rx in (("lin", lin_rx), ("br", br_rx)):
+            mm = rx.fullmatch(c)
+            if mm:
+                total = schema.canonical_compound(next(g for g in mm.groups() if g))
+                if total:
+                    pairs[total][kind] = c
+    summed: dict[str, int] = defaultdict(int)
+    one_censored: dict[str, int] = defaultdict(int)
+    both_censored: dict[str, int] = defaultdict(int)
+    blank: dict[str, int] = defaultdict(int)
     for row in rows.values():
-        for total in ("PFOS", "PFOA", "PFHxS"):
-            lin = next((c for c in extra_cols if re.fullmatch(rf"(?:l|lin|n)[-_ ]?{total}|{total}\s*\((?:l|lin|linear)\)|linear\s*{total}", c, re.I)), None)
-            br = next((c for c in extra_cols if re.fullmatch(rf"(?:br|b)[-_ ]?{total}|{total}\s*\((?:br|branched)\)|branched\s*{total}", c, re.I)), None)
+        for total, pc in pairs.items():
+            lin, br = pc.get("lin"), pc.get("br")
             if not lin or not br or row.get(total) not in (None, ""):
                 continue
-            try:
-                a, b = float(row.get(lin)), float(row.get(br))
-            except (TypeError, ValueError):
+            a, b = _iso_part(row.get(lin)), _iso_part(row.get(br))
+            if a is None or b is None:   # an isomer not reported for this sample: no total
                 if row.get(lin) not in (None, "") or row.get(br) not in (None, ""):
-                    issues.append({"level": "review", "sample": row["Sample Name"], "source": None,
-                                   "issue": f"ISOMERS: {total} total left blank ({lin}={row.get(lin)!r}, {br}={row.get(br)!r})"})
+                    blank[total] += 1
                 continue
-            row[total] = _fmt_num(a + b)
-            issues.append({"level": "review", "sample": row["Sample Name"], "source": None,
-                           "issue": f"ISOMERS: {total} = {lin} + {br} ({row.get(lin)} + {row.get(br)}); paper gives no total"})
+            (ka, va), (kb, vb) = a, b
+            if ka == kb == "num":
+                row[total] = _fmt_num(va + vb)
+                summed[total] += 1
+            elif "num" in (ka, kb):
+                row[total] = _fmt_num(va if ka == "num" else vb)
+                one_censored[total] += 1
+            elif ka == kb == "lt":
+                row[total] = f"<{_fmt(va + vb)}"
+                both_censored[total] += 1
+            else:                         # bare ND with no limit on at least one side
+                row[total] = "ND"
+                both_censored[total] += 1
+    for total, pc in sorted(pairs.items()):   # one note per compound, not one per row
+        if summed[total] or one_censored[total] or both_censored[total] or blank[total]:
+            issues.append({"level": "review", "sample": "*", "source": None,
+                           "issue": f"ISOMERS: {total} from {pc.get('lin')} + {pc.get('br')}: summed in {summed[total]} rows, "
+                                    f"detected isomer only (other below its limit) in {one_censored[total]}, "
+                                    f"both censored in {both_censored[total]}, left blank in {blank[total]} "
+                                    "(an isomer not reported)"})
+    for comp, n in sorted(bracketed.items()):
+        issues.append({"level": "review", "sample": "*", "source": None,
+                       "issue": f"BRACKETED: {n} {comp} value(s) printed in brackets (usually between LOD and LOQ); "
+                                "entered as the number, check the paper's footnote"})
 
     out_cols = list(schema.columns) + ["Water Body"] + extra_cols
     n_china = sum(1 for r in rows.values() if r.get("Latitude") is not None) if china else 0

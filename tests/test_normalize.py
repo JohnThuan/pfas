@@ -181,6 +181,8 @@ def test_protocol_join_rules():
     assert out["columns"][-3:] == ["L-PFOS", "br-PFOS", "HFPO-TA"]
     codes = {i["issue"].split(":")[0] for i in out["issues"]}
     assert {"GCJ02", "ISOMERS"} <= codes
+    assert norm_value("(0.017)", 1.0) == ("0.017", None)          # bracketed = detected below LOQ
+
     lim = next(l for l in out["lods"] if l["Sample Type"] == "Sediment or Soil")
     assert lim["LOD as reported"] == "20" and lim["Unit as reported"] == "pg/g dw"
 
@@ -196,3 +198,16 @@ def test_score_matches_site_prefixes_and_gold_matrices():
     r = score(pred, gold, s)
     assert r["matched_rows"] == 2 and r["value_accuracy"] == 1.0
     assert r["other_matrix_rows"] == 1
+
+
+def test_isomer_totals_with_censored_parts():
+    s = _mini_schema()
+    cases = {"A": ("2.0", "<0.01", 2.0), "B": ("<0.05", "<0.01", "<0.06"), "C": ("1", "0.5", 1.5), "D": ("1", None, None)}
+    meas = []
+    for name, (lin, br, _) in cases.items():
+        meas.append({"sample_name": name, "sample_type": "river", "compound": "n-PFHxS", "value": lin, "unit": "ng/L", "source": "x"})
+        if br is not None:
+            meas.append({"sample_name": name, "sample_type": "river", "compound": "br-PFHxS", "value": br, "unit": "ng/L", "source": "x"})
+    out = to_rows({"paper": {"year": 2020}, "sites": [], "measurements": meas, "flags": []}, s, "T 2020")
+    got = {r["Sample Name"]: r["PFHxS"] for r in out["rows"]}
+    assert got == {k: v[2] for k, v in cases.items()}
