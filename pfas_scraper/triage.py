@@ -54,13 +54,18 @@ def triage(paper: Paper, schema: LabSchema, budget_chars: int = 120_000,
     names = sorted({c for c in schema.compounds} | {"PFUA", "PFDoDA", "PFAS"}, key=len, reverse=True)
     compound_re = re.compile(r"\b(" + "|".join(re.escape(n) for n in names) + r")\b")
 
+    from .extract import _preview   # a spreadsheet costs only its preview: table_maps read the full sheet in code
+
+    def cost(c: Chunk) -> int:
+        return len(_preview(c.text))
+
     log, keep, used = [], [], 0
     scored = [(c, _score(c, compound_re)) for c in paper.chunks]
 
     # 1) methods/abstract: first pages of the main paper, always kept
     for c, s in scored:
         if c.source == "main" and c.page <= keep_first_pages:
-            keep.append(c); used += len(c.text)
+            keep.append(c); used += cost(c)
             s["decision"] = "keep: methods/abstract"
     # 2) data chunks by score until the budget runs out
     rest = sorted([(c, s) for c, s in scored if "decision" not in s],
@@ -68,10 +73,10 @@ def triage(paper: Paper, schema: LabSchema, budget_chars: int = 120_000,
     for c, s in rest:
         if s["score"] < 15:
             s["decision"] = "drop: low score"
-        elif used + len(c.text) > budget_chars:
+        elif used + cost(c) > budget_chars:
             s["decision"] = "drop: over budget"
         else:
-            keep.append(c); used += len(c.text)
+            keep.append(c); used += cost(c)
             s["decision"] = "keep: data"
     log = [s for _, s in scored]
 
