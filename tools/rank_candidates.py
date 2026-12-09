@@ -180,7 +180,7 @@ def main():
         score += {"open access": 2, "Elsevier (TDM key)": 1.5}.get(r["access"], 0)
         score += 2 if (cont in priority or r["gap_state"]) else 0
         score += 1.5 if r["source_hint"] else 0
-        size = r["n_sites"] or r["n_samples"]   # sites when stated, else samples
+        size = max(r["n_sites"], r["n_samples"])   # sites and samples weigh the same: one site sampled 100x is time-series data
         score += 2 if size >= 50 else 1.5 if size >= 20 else 1 if size >= 10 else 0
         r["score"] = score
         ranked.append(r)
