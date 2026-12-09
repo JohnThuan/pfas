@@ -14,6 +14,7 @@ Score (higher = extract first), following the extraction protocol's screening pr
                    change with --priority "Asia,Africa,..."); other regions 0
                    US papers in states listed with --priority-states (data gaps) also +2
   near a source    fluorochemical plant, AFFF/firefighting, airport, military, sulfluramid, industrial park +1.5
+  how much data    sites (or samples) counted in the abstract: >=50 +2, 20-49 +1.5, 10-19 +1, fewer or unstated 0
 """
 from __future__ import annotations
 
@@ -73,6 +74,28 @@ def us_states(text: str) -> list[str]:
 
 _SOURCE = re.compile(r"\b(fluorochemical|fluoropolymer|manufactur\w+|industrial park|AFFF|firefighting|fire-fighting|"
                      r"aqueous film|airport|air base|military|sulfluramid|landfill|plant)\b", re.I)
+_WORDNUM = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen "
+                                       "fourteen fifteen sixteen seventeen eighteen nineteen twenty".split())}
+_WORDNUM.update({"thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+                 "hundred": 100})
+_COUNT = re.compile(r"\b(\d{1,3}(?:,\d{3})+|\d{1,5}|" + "|".join(_WORDNUM) + r")\s+(?:[A-Za-z-]+\s+){0,3}?"
+                    r"(sites?|stations?|locations?|sampling points?|rivers?|lakes?|wells?|samples?)\b", re.I)
+
+
+def data_size(text: str) -> tuple[int, int]:
+    """Largest site-like and sample counts stated in the abstract, e.g. '120 water samples from 45 sites'."""
+    sites = samples = 0
+    for num, noun in _COUNT.findall(text):
+        n = int(num.replace(",", "")) if num[0].isdigit() else _WORDNUM[num.lower()]
+        if n > 20000 or 1900 <= n <= 2100:   # years and other numbers that are not counts
+            continue
+        if noun.lower().startswith("sample"):
+            samples = max(samples, n)
+        else:
+            sites = max(sites, n)
+    return sites, samples
+
+
 _OA = {"gold", "hybrid", "green", "bronze", "diamond"}
 DEFAULT_PRIORITY = "Asia,Latin America,Canada,Africa,Oceania"
 
@@ -144,6 +167,8 @@ def main():
             continue
         places, cont = where(f"{r['title']} {r.get('abstract', '')}")
         states = us_states(f"{r['title']} {r.get('abstract', '')}") if cont == "United States" else []
+        n_sites, n_samples = data_size(f"{r['title']} {r.get('abstract', '')}")
+        r.update(n_sites=n_sites, n_samples=n_samples)
         r.update(places=places, continent=cont, access=access(r), us_states=", ".join(states),
                  gap_state=bool(gap_states & set(states)),
                  source_hint=", ".join(sorted({m.lower() for m in _SOURCE.findall(f"{r['title']} {r.get('abstract', '')}")})))
@@ -155,6 +180,8 @@ def main():
         score += {"open access": 2, "Elsevier (TDM key)": 1.5}.get(r["access"], 0)
         score += 2 if (cont in priority or r["gap_state"]) else 0
         score += 1.5 if r["source_hint"] else 0
+        size = r["n_sites"] or r["n_samples"]   # sites when stated, else samples
+        score += 2 if size >= 50 else 1.5 if size >= 20 else 1 if size >= 10 else 0
         r["score"] = score
         ranked.append(r)
     ranked.sort(key=lambda r: (-r["score"], -(r.get("year") or 0)))
@@ -164,7 +191,8 @@ def main():
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Ranked"
-    cols = ["rank", "score", "est_cost_usd", "cumulative_usd", "within_budget", "year", "region", "us_states", "places_named",
+    cols = ["rank", "score", "est_cost_usd", "cumulative_usd", "within_budget", "year", "region", "us_states", "sites_in_abstract",
+            "samples_in_abstract", "places_named",
             "access", "near_source", "screen", "screen_reason", "journal", "title", "doi"]
     ws.append(cols)
     total, n_budget = 0.0, 0
@@ -175,7 +203,7 @@ def main():
         n_budget += inside and cost > 0
         r["in_budget"] = inside and cost > 0
         ws.append([i, r["score"], cost, round(total, 2), "yes" if inside else "", r.get("year"), r["continent"],
-                   r["us_states"], r["places"], r["access"], r["source_hint"], r["decision"], r["reason"], r.get("journal"),
+                   r["us_states"], r["n_sites"] or "", r["n_samples"] or "", r["places"], r["access"], r["source_hint"], r["decision"], r["reason"], r.get("journal"),
                    r["title"], f"https://doi.org/{r['doi']}"])
     for c in ws[1]:
         c.font = Font(bold=True)
@@ -185,7 +213,8 @@ def main():
     sm = wb.create_sheet("Summary")
     sm.append(["Query", args.query])
     yrs = [r.get("year") for r in ranked if r.get("year")]
-    sm.append(["Search filter: publication years", f"{args.year_from} or later" if args.year_to >= 2100 else f"{args.year_from}-{args.year_to}"])
+    sm.append(["Search filter: publication years", f"{args.year_from} or later" if args.year_to >= 2100
+               else f"{args.year_from}-{args.year_to}"])
     sm.append(["Ranked papers: publication years", f"{min(yrs)}-{max(yrs)}" if yrs else "n/a"])
     sm.append(["Found in OpenAlex", len(rows)])
     sm.append(["Already in the database (excluded)", already])
