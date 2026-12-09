@@ -95,3 +95,19 @@ def test_lods_and_overview():
     l = out["lods"][0]
     assert l["Compound"] == "PFUnDA" and l["LOD_Limit of Detection"] == 0.05 and l["LOQ_Limit of Quantification"] == 0.15
     assert out["overview"]["country"] == "Vietnam"
+
+
+def test_methods_and_sample_types_international():
+    from pfas_scraper.normalize import norm_method, norm_sample_type
+    assert norm_method("USEPA 537.1 with SPE") == "EPA 537.1"
+    assert norm_method("DIN EN ISO 21675:2019") == "ISO 21675"
+    assert norm_method("NF EN 17892") == "EN 17892"
+    assert norm_method("according to DIN 38407-42 (2011)") == "DIN 38407-42"
+    assert norm_method("ASTM D7979-20") == "ASTM D7979"
+    assert norm_method("HPLC–MS/MS after WAX cartridge") == "Unnamed_SPE_LCMS_MS"
+    assert norm_method("samples were collected in HDPE bottles") == "Undisclosed"
+    assert norm_sample_type("estuarine water") == "Ocean_Marine_or_Sea"
+    assert norm_sample_type("surface sediment") == "Sediment or Soil"
+    assert norm_sample_type("fish pond water") == "Surface Water"
+    assert norm_sample_type("river water below WWTP effluent") == "Surface Water"
+    assert norm_sample_type("seasonal river water") == "Surface Water"

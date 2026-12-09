@@ -82,6 +82,30 @@ def _fmt(x: float) -> str:
     return f"{x:.10g}"
 
 
+# Non-detects as "<limit" (lab protocol, section 3): the model trained on this data needs the number to use
+# the sample. "ND"/"<LOD"/"<MDL" take the compound's LOD (MDL); "<LOQ"/"<MQL"/"<RL" take its LOQ.
+_LOQ_MARK = re.compile(r"(loq|mql|mrl|ql|rl)$", re.I)
+
+
+def nd_to_limit(marker: str, lod_rec: dict | None, unit: str | None) -> tuple[str, str | None]:
+    """'ND' -> '<0.3' using the paper's limit table (same unit only). Returns (value, note).
+    The marker is kept, with a note, when the paper prints no usable limit for that compound."""
+    if lod_rec is None:
+        return marker, "no limit printed for this compound"
+    if lod_rec.get("Units") != unit:
+        return marker, f"limit is in {lod_rec.get('Units')} but the sample is in {unit}"
+    lod, loq = lod_rec.get("LOD_Limit of Detection"), lod_rec.get("LOQ_Limit of Quantification")
+    want_loq = bool(_LOQ_MARK.search(marker))
+    for i, lim in enumerate((loq, lod) if want_loq else (lod, loq)):
+        try:
+            lim = float(lim)
+        except (TypeError, ValueError):
+            continue
+        note = None if i == 0 else f"written with the {'LOD' if want_loq else 'LOQ'} (no {'LOQ' if want_loq else 'LOD'} printed)"
+        return f"<{_fmt(lim)}", note
+    return marker, "limit table has no value for this compound"
+
+
 def _fmt_num(x: float):
     r = float(f"{x:.10g}")
     return int(r) if r.is_integer() and abs(r) < 1e15 else r
@@ -153,36 +177,73 @@ def norm_sample_type(raw: str | None) -> str | None:
     for t in SAMPLE_TYPES:
         if raw.strip().lower() == t.lower():
             return t
-    r = raw.lower()
-    if any(w in r for w in ("sediment", "soil")):
-        return "Sediment or Soil"
-    if any(w in r for w in ("sea", "marine", "ocean", "coastal")):
-        return "Ocean_Marine_or_Sea"
-    if any(w in r for w in ("fish", "biota", "tissue")):
-        return "Fish Tissue"
-    if "leachate" in r:
-        return "Landfill Leachate"
-    if "snow" in r:
-        return "Snow"
-    if "rain" in r or "precipitation" in r:
-        return "Rain Water"
-    if "ground" in r or "well" in r:
-        return "Ground Water"
-    if "drinking" in r or "tap" in r:
-        return "Tap Water"
-    if "effluent" in r or "wastewater" in r or "waste water" in r or "wwtp" in r:
-        return "Waste Water (Unsepecified)"
-    if any(w in r for w in ("river", "lake", "stream", "surface", "reservoir", "estuar", "creek")):
-        return "Surface Water"
+    # Whole-word rules, checked in this order (lab protocol, section 5). Substrings caused mix-ups before:
+    # "sea" in "season", "ground" in "background", "rain" in "drainage", "tap" in "Tapajos".
+    for t, rx in _SAMPLE_TYPE_RULES:
+        if rx.search(raw):
+            return t
     return "Other"
 
 
+def _rx(words: str) -> re.Pattern:
+    return re.compile(rf"\b(?:{words})\b", re.I)
+
+
+_SURFACE_WORDS = (r"rivers?|riverine|lakes?|streams?|creeks?|brooks?|canals?|ditch(?:es)?|channels?|ponds?|reservoirs?|"
+                  r"tributar(?:y|ies)|wetlands?|marsh(?:es)?|swamps?|impoundments?|surface\s*waters?|fresh\s*waters?")
+_SAMPLE_TYPE_RULES = [
+    # not template rows (protocol: own sheet), so they must not be mistaken for water or sediment
+    ("Other", _rx(r"pore\s*waters?|interstitial\s*waters?|suspended\s*(?:particulate|solids|sediments?)|spm|"
+                  r"sludge|biosolids?|dust|air|foam")),
+    ("Sediment or Soil", _rx(r"sediments?|soils?|dirt|mud|silt|clay|sand|bed\s*material")),
+    ("Fish Tissue", re.compile(r"^(?!.*\bwaters?\b).*\b(?:fish|biota|tissues?|shellfish|mussels?|oysters?|clams?|crabs?|"
+                               r"shrimps?|bivalves?|molluscs?|mollusks?|invertebrates?|plankton|birds?|eggs?|livers?|"
+                               r"muscles?|plasma|serum)\b", re.I)),          # "fish pond water" stays water
+    ("Landfill Leachate", _rx(r"leachates?")),
+    # wastewater/landfill words only when no river or lake word: "river water below a WWTP effluent" is surface water
+    ("Waste Water (Unsepecified)", re.compile(rf"^(?!.*\b(?:{_SURFACE_WORDS})\b).*\b(?:effluents?|influents?|sewage|"
+                                              r"waste\s*waters?|wastewaters?)\b", re.I)),
+    ("Landfill Leachate", re.compile(rf"^(?!.*\b(?:{_SURFACE_WORDS})\b).*\blandfills?\b", re.I)),
+    ("Ocean_Marine_or_Sea", _rx(r"seas?|sea\s*waters?|seawaters?|marine|oceans?|oceanic|coastal|coasts?|estuar(?:y|ies|ine)|"
+                                r"bays?|harbou?rs?|lagoons?|gulfs?|fjords?|tidal|brackish|saline\s*waters?")),
+    ("Snow", _rx(r"snow|snowmelt|ice\s*cores?")),
+    ("Rain Water", _rx(r"rain|rainwater|rain\s*water|precipitation|wet\s*deposition|stormwater\s*runoff")),
+    ("Ground Water", _rx(r"ground\s*waters?|groundwaters?|wells?|boreholes?|aquifers?|spring\s*waters?|karst\s*springs?")),
+    ("Tap Water", _rx(r"tap|tap\s*waters?|drinking\s*waters?|potable|finished\s*waters?|distribution\s*system|bottled\s*waters?")),
+    ("Surface Water", _rx(_SURFACE_WORDS + r"|surface")),
+    ("Waste Water (Unsepecified)", _rx(r"wwtps?|stps?|wastewater\s*treatment")),   # only when no river/lake word above
+]
+
+
+# Named standards, checked in order; the first one cited wins. A national adoption of an
+# ISO/EN standard ("DIN EN ISO 21675", "NF EN 17892") is reported as the ISO/EN number.
+_METHOD_RULES = [
+    ("EPA",  re.compile(r"\b(?:US\s*)?EPA\s*(?:Method\s*)?(\d{3,4}(?:\.\d)?)", re.I)),        # EPA 537.1 / 533 / 1633 / 8327
+    ("ISO",  re.compile(r"\bISO\s*(\d{4,5}(?:-\d+)?)", re.I)),                       # ISO 21675, ISO 25101
+    ("CEN/TS", re.compile(r"\bCEN/TS\s*(\d{4,5}(?:-\d+)?)", re.I)),                  # CEN/TS 15968
+    ("EN",   re.compile(r"\bEN\s*(\d{4,5}(?:-\d+)?)", re.I)),                         # EN 17892
+    ("DIN",  re.compile(r"\bDIN\s*(\d{5}-\d+)", re.I)),                               # DIN 38407-42, DIN 38414-14
+    ("ASTM", re.compile(r"\bASTM\s*(?:Method\s*)?([A-Z]\d{4})", re.I)),              # ASTM D7979, D7968
+]
+# In-house SPE / LC-MS/MS wording (whole words, so "samples" or "forms" no longer count as "MS")
+_LCMS_WORDS = re.compile(r"\b(?:(?:U?H?P|UP)?LC|LC-MS(?:/MS)?|LC[-–]?MS|MS/MS|HRMS|SPE|WAX|Oasis|Orbitrap|"
+                         r"Q-?TOF|triple\s*quadrupole|direct\s*injection|chromatograph\w*|spectromet\w*)\b", re.I)
+
+
 def norm_method(raw: str | None) -> str:
-    """Map a paper's method text onto the lab's vocabulary:
-    'EPA 1633' / 'EPA 537.1' / 'EPA 533' / 'EPA 8327' when an EPA method is named,
+    """Map a paper's method text onto the lab's vocabulary: the cited standard when one is
+    named ('EPA 1633', 'ISO 21675', 'EN 17892', 'DIN 38407-42', 'ASTM D7979'),
     'Unnamed_SPE_LCMS_MS' for in-house SPE + LC-MS/MS, else 'Undisclosed'."""
     if not raw or not str(raw).strip():
         return METHOD_UNKNOWN
+    s = str(raw)
+    for body, rx in _METHOD_RULES:
+        m = rx.search(s)
+        if m:
+            return f"{body} {m.group(1).upper()}"
+    if _LCMS_WORDS.search(s):
+        return METHOD_UNNAMED
+    return METHOD_UNKNOWN
     s = str(raw)
     m = re.search(r"EPA\s*(?:Method\s*)?(\d{3,4}(?:\.\d)?)", s, re.I)
     if m:
@@ -328,6 +389,28 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
                 if not err and v is not None:
                     rec[col] = v
     lod_rows = [lods[c] for c in schema.compounds if c in lods]
+
+    # non-detects -> "<limit" from the paper's own limit table (marker kept and flagged when there is none)
+    nd_notes: dict[tuple, int] = defaultdict(int)
+    replaced: dict[tuple, str] = {}
+    for row in out_rows:
+        for comp in schema.compounds:
+            v = row.get(comp)
+            if not (isinstance(v, str) and _ND.match(v)):
+                continue
+            new, note = nd_to_limit(v, lods.get(comp), row.get("Units"))
+            if note:
+                nd_notes[(comp, v, note)] += 1
+            if new != v:
+                row[comp] = new
+                replaced[(row["Sample Name"], row["Sample Type"], comp)] = new
+    for p in prov:
+        new = replaced.get((p["Sample Name"], p["Sample Type"], p["Compound"]))
+        if new is not None:
+            p["Value"] = new
+    for (comp, marker, note), n in sorted(nd_notes.items()):
+        issues.append({"level": "review" if note.startswith("written") else "warn", "sample": "*", "source": None,
+                       "issue": f"NONDETECT_LIMIT: {n} {comp} non-detect(s) '{marker}': {note}"})
 
     overview = {
         "analysis_method": norm_method(paper.get("analysis_method")),

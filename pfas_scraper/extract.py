@@ -50,7 +50,7 @@ TOOL = {
                 "properties": {
                     "first_author": {"type": "string"},
                     "year": {"type": "integer"},
-                    "analysis_method": {"type": "string", "description": "e.g. 'EPA 1633', 'SPE + LC-MS/MS'"},
+                    "analysis_method": {"type": "string", "description": "the standard cited, as written (e.g. 'EPA 1633', 'ISO 21675', 'DIN 38407-42', 'EN 17892', 'ASTM D7979'), else the technique (e.g. 'SPE + LC-MS/MS')"},
                     "sampling_period_text": {"type": "string", "description": "sampling dates as printed, e.g. 'April 2019'"},
                     "country": {"type": "string"},
                     "state_or_region": {"type": "string", "description": "state, province or river basin, if given"},
