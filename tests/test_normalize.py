@@ -59,7 +59,8 @@ def test_join_and_template_columns():
         "flags": [],
     }
     out = to_rows(ext, s, "Test_et_al_2020")
-    assert list(out["rows"][0].keys()) == list(s.columns)
+    # template columns first, then Water Body and compounds not in the template (protocol section 2)
+    assert list(out["rows"][0].keys()) == list(s.columns) + ["Water Body", "Weird-PFAS"]
     r1 = next(r for r in out["rows"] if r["Sample Name"] == "S1")
     assert r1["PFUnDA"] == 0.5 and r1["PFOS"] == "ND" and r1["Latitude"] == 10.5
     assert r1["Sampling Year"] == 2019 and r1["Sampling Month"] == 4
