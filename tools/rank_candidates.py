@@ -10,7 +10,9 @@ Score (higher = extract first), following the extraction protocol's screening pr
   screen decision  include +3, maybe +1 (excluded papers are listed separately, never costed)
   sampling era     published 2015 or later +2 (the model trains on 2015 onward first)
   can we get it    open access +2, Elsevier (TDM key) +1.5, other paywalled 0 (needs a manual download)
-  where            Asia, Africa, South/Central America, Oceania +2 (under-sampled); Europe +1
+  where            priority regions +2 (default: Asia, Latin America, Canada, Africa, Oceania incl. Australia;
+                   change with --priority "Asia,Africa,..."); other regions 0
+                   US papers in states listed with --priority-states (data gaps) also +2
   near a source    fluorochemical plant, AFFF/firefighting, airport, military, sulfluramid, industrial park +1.5
 """
 from __future__ import annotations
@@ -33,7 +35,7 @@ CONTINENT = {
     "Africa": "Africa African Nigeria Ghana Kenya Ethiopia Uganda Tanzania Rwanda South-Africa Egypt Morocco Algeria "
               "Tunisia Cameroon Senegal Zimbabwe Zambia Malawi Mozambique Botswana Namibia Madagascar Benin Togo "
               "Burkina-Faso Mali Niger Sudan Congo Angola Ivory-Coast Cote-d'Ivoire",
-    "South/Central America": "Brazil Brazilian Argentina Chile Peru Ecuador Colombia Venezuela Bolivia Uruguay "
+    "Latin America": "Brazil Brazilian Argentina Chile Peru Ecuador Colombia Venezuela Bolivia Uruguay "
                              "Paraguay Mexico Mexican Guatemala Honduras Nicaragua Costa-Rica Panama Cuba "
                              "Dominican-Republic Puerto-Rico Haiti Jamaica Amazon Patagonia Caribbean South-America Latin-America "
                              "Central-America",
@@ -42,18 +44,44 @@ CONTINENT = {
               "Belgium France French Spain Spanish Portugal Italy Italian Switzerland Austria Poland Czech Slovakia "
               "Hungary Romania Bulgaria Greece Serbia Croatia Slovenia Ireland UK United-Kingdom England Scotland Wales "
               "Britain British Estonia Latvia Lithuania Ukraine Belarus Russia Russian Baltic Rhine Danube Elbe",
-    "North America": "USA U.S. United-States North-America Canada Canadian Great-Lakes Alaska",
+    "Canada": "Canada Canadian Ontario Quebec Québec British-Columbia Alberta Manitoba Saskatchewan Nova-Scotia "
+              "New-Brunswick Newfoundland Labrador Yukon Nunavut Northwest-Territories St.-Lawrence Montreal Toronto "
+              "Vancouver",
+    "United States": "USA U.S. United-States North-America Alaska Great-Lakes",
     "Polar": "Arctic Antarctic Antarctica Svalbard Greenland Tibetan-Plateau",
 }
 _PLACES = [(re.compile(r"(?<!\w)" + re.escape(w.replace("-", " ")) + r"(?!\w)"), w.replace("-", " "), cont)
            for cont, words in CONTINENT.items() for w in words.split()]
+US_STATES = ("Alabama Alaska Arizona Arkansas California Colorado Connecticut Delaware Florida Georgia Hawaii Idaho "
+             "Illinois Indiana Iowa Kansas Kentucky Louisiana Maine Maryland Massachusetts Michigan Minnesota "
+             "Mississippi Missouri Montana Nebraska Nevada New-Hampshire New-Jersey New-Mexico New-York "
+             "North-Carolina North-Dakota Ohio Oklahoma Oregon Pennsylvania Rhode-Island South-Carolina South-Dakota "
+             "Tennessee Texas Utah Vermont Virginia Washington West-Virginia Wisconsin Wyoming").split()
+US_STATES = [w.replace("-", " ") for w in US_STATES]
+# "Virginia" inside "West Virginia", "Kansas" inside "Arkansas" etc. are handled by matching longest names first
+_STATE_RX = [(st, re.compile(r"(?<!\w)" + re.escape(st) + r"(?!\w)")) for st in sorted(US_STATES, key=len, reverse=True)]
+
+
+def us_states(text: str) -> list[str]:
+    found = []
+    for st, rx in _STATE_RX:
+        if rx.search(text):
+            found.append(st)
+            text = rx.sub(" ", text)   # so "West Virginia" does not also count as "Virginia"
+    return found
+
+
 _SOURCE = re.compile(r"\b(fluorochemical|fluoropolymer|manufactur\w+|industrial park|AFFF|firefighting|fire-fighting|"
                      r"aqueous film|airport|air base|military|sulfluramid|landfill|plant)\b", re.I)
 _OA = {"gold", "hybrid", "green", "bronze", "diamond"}
-_UNDERSAMPLED = {"Asia", "Africa", "South/Central America", "Oceania"}
+DEFAULT_PRIORITY = "Asia,Latin America,Canada,Africa,Oceania"
 
 
 def where(text: str) -> tuple[str, str]:
+    states = us_states(text)
+    if states:
+        text = text + " USA"   # a named state places the study in the United States
+        text = re.sub(r"New Mexico", " ", text)
     hits = Counter()
     conts = {}
     for rx, name, cont in _PLACES:
@@ -84,9 +112,21 @@ def main():
     ap.add_argument("--budget", type=float, default=200.0, help="API budget in dollars")
     ap.add_argument("--cost", type=float, default=0.30, help="estimated cost per extracted paper (dollars)")
     ap.add_argument("--exclude-dois", help="text/CSV file of DOIs already in the database (one per line or a 'doi' column)")
+    ap.add_argument("--priority", default=DEFAULT_PRIORITY,
+                    help=f"comma-separated regions scored +2; choose from: {', '.join(CONTINENT)}")
+    ap.add_argument("--priority-states", default="",
+                    help='comma-separated US states with data gaps, scored +2 like priority regions, e.g. "Texas,Montana"')
     ap.add_argument("--out", default="candidates_ranked.xlsx")
     args = ap.parse_args()
     load_dotenv()
+    priority = {x.strip() for x in args.priority.split(",") if x.strip()}
+    gap_states = {x.strip() for x in args.priority_states.split(",") if x.strip()}
+    bad_states = gap_states - set(US_STATES)
+    if bad_states:
+        sys.exit(f"unknown state(s) {sorted(bad_states)}; spell them out, e.g. 'North Carolina'")
+    unknown = priority - set(CONTINENT)
+    if unknown:
+        sys.exit(f"unknown region(s) {sorted(unknown)}; choose from: {', '.join(CONTINENT)}")
 
     done = set()
     if args.exclude_dois:
@@ -103,7 +143,9 @@ def main():
             already += 1
             continue
         places, cont = where(f"{r['title']} {r.get('abstract', '')}")
-        r.update(places=places, continent=cont, access=access(r),
+        states = us_states(f"{r['title']} {r.get('abstract', '')}") if cont == "United States" else []
+        r.update(places=places, continent=cont, access=access(r), us_states=", ".join(states),
+                 gap_state=bool(gap_states & set(states)),
                  source_hint=", ".join(sorted({m.lower() for m in _SOURCE.findall(f"{r['title']} {r.get('abstract', '')}")})))
         if r["decision"] == "exclude":
             screened_out.append(r)
@@ -111,7 +153,7 @@ def main():
         score = 3 if r["decision"] == "include" else 1
         score += 2 if (r.get("year") or 0) >= 2015 else 0
         score += {"open access": 2, "Elsevier (TDM key)": 1.5}.get(r["access"], 0)
-        score += 2 if cont in _UNDERSAMPLED else (1 if cont == "Europe" else 0)
+        score += 2 if (cont in priority or r["gap_state"]) else 0
         score += 1.5 if r["source_hint"] else 0
         r["score"] = score
         ranked.append(r)
@@ -122,7 +164,7 @@ def main():
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Ranked"
-    cols = ["rank", "score", "est_cost_usd", "cumulative_usd", "within_budget", "year", "continent", "places_named",
+    cols = ["rank", "score", "est_cost_usd", "cumulative_usd", "within_budget", "year", "region", "us_states", "places_named",
             "access", "near_source", "screen", "screen_reason", "journal", "title", "doi"]
     ws.append(cols)
     total, n_budget = 0.0, 0
@@ -131,8 +173,9 @@ def main():
         total += cost
         inside = total <= args.budget
         n_budget += inside and cost > 0
+        r["in_budget"] = inside and cost > 0
         ws.append([i, r["score"], cost, round(total, 2), "yes" if inside else "", r.get("year"), r["continent"],
-                   r["places"], r["access"], r["source_hint"], r["decision"], r["reason"], r.get("journal"),
+                   r["us_states"], r["places"], r["access"], r["source_hint"], r["decision"], r["reason"], r.get("journal"),
                    r["title"], f"https://doi.org/{r['doi']}"])
     for c in ws[1]:
         c.font = Font(bold=True)
@@ -141,19 +184,33 @@ def main():
 
     sm = wb.create_sheet("Summary")
     sm.append(["Query", args.query])
-    sm.append(["Years", f"{args.year_from}-{args.year_to}"])
+    yrs = [r.get("year") for r in ranked if r.get("year")]
+    sm.append(["Search filter: publication years", f"{args.year_from} or later" if args.year_to >= 2100 else f"{args.year_from}-{args.year_to}"])
+    sm.append(["Ranked papers: publication years", f"{min(yrs)}-{max(yrs)}" if yrs else "n/a"])
     sm.append(["Found in OpenAlex", len(rows)])
     sm.append(["Already in the database (excluded)", already])
     sm.append(["Screened out (no field data: reviews, treatment, exposure, ...)", len(screened_out)])
     sm.append(["Candidates ranked", len(ranked)])
     sm.append(["Assumed cost per paper (USD)", args.cost])
     sm.append(["Budget (USD)", args.budget])
+    sm.append(["Priority regions (+2)", ", ".join(sorted(priority))])
+    sm.append(["Priority US states (+2)", ", ".join(sorted(gap_states)) or "none given"])
     sm.append(["Papers covered by the budget (fetchable automatically)", n_budget])
     sm.append(["Cost to extract every fetchable candidate (USD)", round(total, 2)])
     sm.append([])
-    sm.append(["Candidates by continent", "count"])
+    sm.append(["Candidates by region", "count", "within budget"])
+    in_budget = Counter(r["continent"] or "not named in title/abstract" for r in ranked if r.get("in_budget"))
     for k, v in Counter(r["continent"] or "not named in title/abstract" for r in ranked).most_common():
-        sm.append([k, v])
+        sm.append([k, v, in_budget.get(k, 0)])
+    sm.append([])
+    sm.append(["US candidates by state", "count", "within budget"])
+    st_all, st_in = Counter(), Counter()
+    for r in ranked:
+        for st in filter(None, r["us_states"].split(", ")):
+            st_all[st] += 1
+            st_in[st] += bool(r.get("in_budget"))
+    for k, v in st_all.most_common():
+        sm.append([k + (" (priority)" if k in gap_states else ""), v, st_in[k]])
     sm.append([])
     sm.append(["Candidates by access", "count"])
     for k, v in Counter(r["access"] for r in ranked).most_common():
