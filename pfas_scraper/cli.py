@@ -216,6 +216,9 @@ def cmd_score(args):
             print("   mismatch", m)
         if r["unmatched_gold"]:
             print("   gold rows not found:", r["unmatched_gold"][:20])
+        if r.get("other_matrix_rows"):
+            print(f"   not scored: {r['other_matrix_rows']} rows in matrices the gold sheet does not cover "
+                  f"({', '.join(r['other_matrix_types'])})")
     (out / "validation.json").write_text(json.dumps(results, indent=1, default=str))
     if not results:
         sys.exit(f"no scored papers: no *_PFASDATA.csv in {out} for papers with a gold file")

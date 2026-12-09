@@ -293,8 +293,10 @@ def _skey(name: str) -> str:
 
 
 # the model admitting it skipped cells: a detected-only subset biases any model trained on it
-_OMITTED = re.compile(r"\b(omitted|for brevity|not (all )?(transcribed|recorded|extracted)|truncated|"
-                      r"remaining (rows|samples|values) (were|are) not)\b", re.I)
+_OMITTED = re.compile(r"\b(for brevity|truncated|remaining (rows|samples|values) (were|are) not|"
+                      r"(values|cells|rows|samples|concentrations|non-?detects)\b[^.;]{0,40}\b(omitted|not (all )?"
+                      r"(transcribed|recorded|extracted))|(omitted|did not (transcribe|record|extract))\b[^.;]{0,40}"
+                      r"\b(values|cells|rows|samples|concentrations|non-?detects))\b", re.I)
 
 
 # ---------- main ----------
@@ -430,6 +432,10 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
                            "issue": f"ISOMERS: {total} = {lin} + {br} ({row.get(lin)} + {row.get(br)}); paper gives no total"})
 
     out_cols = list(schema.columns) + ["Water Body"] + extra_cols
+    n_china = sum(1 for r in rows.values() if r.get("Latitude") is not None) if china else 0
+    if n_china:   # one note per paper, not one per row
+        issues.append({"level": "review", "sample": "*", "source": None,
+                       "issue": f"GCJ02: {n_china} China rows; coordinates entered as published, check for GCJ-02"})
     out_rows = []
     for row in rows.values():
         out_rows.append({col: row.get(col) for col in out_cols})
@@ -437,9 +443,7 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
             issues.append({"level": "review", "sample": row["Sample Name"], "source": None,
                            "issue": "OTHER_MATRIX: sample type is Other (e.g. SPM, pore water, sludge); "
                                     "protocol section 5 keeps these on their own sheet, not in the template"})
-        if china and row.get("Latitude") is not None:
-            issues.append({"level": "review", "sample": row["Sample Name"], "source": None,
-                           "issue": "GCJ02: China site; coordinates entered as published, check for GCJ-02"})
+
     has_values = {_skey(r["Sample Name"]) for r in out_rows}
     site_list = [{"Sample Name": r["name"], "Sample Type": r["type"], "Latitude": r["lat"], "Longitude": r["lon"],
                   "Sampling Year": r["year"], "Sampling Month": r["month"], "Sample Date (MM/DD/YYY)": r["date"],

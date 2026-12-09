@@ -183,3 +183,16 @@ def test_protocol_join_rules():
     assert {"GCJ02", "ISOMERS"} <= codes
     lim = next(l for l in out["lods"] if l["Sample Type"] == "Sediment or Soil")
     assert lim["LOD as reported"] == "20" and lim["Unit as reported"] == "pg/g dw"
+
+
+def test_score_matches_site_prefixes_and_gold_matrices():
+    from pfas_scraper.validate import score
+    s = _mini_schema()
+    gold = [{"Sample Name": "Site 1", "Sample Type": "Surface Water", "PFOA": 1.2},
+            {"Sample Name": "Site 8X", "Sample Type": "Surface Water", "PFOA": "<0.05"}]
+    pred = [{"Sample Name": "1", "Sample Type": "Surface Water", "PFOA": "1.2"},
+            {"Sample Name": "8X", "Sample Type": "Surface Water", "PFOA": "<0.05"},
+            {"Sample Name": "1", "Sample Type": "Sediment or Soil", "PFOA": "0.3"}]
+    r = score(pred, gold, s)
+    assert r["matched_rows"] == 2 and r["value_accuracy"] == 1.0
+    assert r["other_matrix_rows"] == 1
