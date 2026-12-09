@@ -507,11 +507,16 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
     # paper-specific detection limits -> the lab's "LODs" tab (compound, LOD, LOQ)
     # protocol section 3: the limit must match the compound AND the matrix; raw values are kept as reported
     lods: dict[tuple, dict] = {}
+    sample_units = {r["Units"] for r in out_rows if r.get("Units")}
+    limit_unit_assumed: set[str] = set()
     for l in extraction.get("lods", []) or []:
         comp = schema.canonical_compound(l.get("compound", ""))
         if comp is None:
             continue
         unit, factor = norm_unit(l.get("unit"))
+        if unit is None and len(sample_units) == 1:   # table without its own unit: use the paper's one unit
+            unit, factor = next(iter(sample_units)), 1.0
+            limit_unit_assumed.add(str(l.get("compound")))
         ltype = norm_sample_type(l.get("sample_type"))
         key = (comp, ltype)
         if key in lods and lods[key]["Units"] != unit:
@@ -528,6 +533,10 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
                 v, err = norm_value(str(l[key]), factor)
                 if not err and v is not None:
                     rec[col] = v
+    if limit_unit_assumed:
+        issues.append({"level": "review", "sample": "*", "source": None,
+                       "issue": f"LIMIT_UNIT_ASSUMED: limits table gives no unit; read in {next(iter(sample_units))}, "
+                                f"the unit of every sample ({len(limit_unit_assumed)} compounds); check the table caption"})
     lod_rows = sorted(lods.values(), key=lambda r: (schema.compounds.index(r["Compound"]), str(r["Sample Type"])))
 
     def limit_for(comp, stype, unit):

@@ -174,7 +174,7 @@ TOOL = {
                         "compound": {"type": "string"},
                         "lod": {"type": "string", "description": "LOD or MDL, verbatim number"},
                         "loq": {"type": "string", "description": "LOQ, MQL or reporting limit, verbatim number"},
-                        "unit": {"type": "string"},
+                        "unit": {"type": "string", "description": "as printed in the table, its header or its caption, e.g. 'ng/L'"},
                         "sample_type": {"type": "string"},
                         "source": {"type": "string"},
                     },
