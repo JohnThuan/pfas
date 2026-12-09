@@ -191,8 +191,8 @@ def main():
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Ranked"
-    cols = ["rank", "score", "est_cost_usd", "cumulative_usd", "within_budget", "year", "region", "us_states", "sites_in_abstract",
-            "samples_in_abstract", "places_named",
+    cols = ["rank", "score", "est_observations", "sites_in_abstract", "samples_in_abstract", "est_cost_usd",
+            "cumulative_usd", "within_budget", "year", "region", "us_states", "places_named",
             "access", "near_source", "screen", "screen_reason", "journal", "title", "doi"]
     ws.append(cols)
     total, n_budget = 0.0, 0
@@ -202,8 +202,9 @@ def main():
         inside = total <= args.budget
         n_budget += inside and cost > 0
         r["in_budget"] = inside and cost > 0
-        ws.append([i, r["score"], cost, round(total, 2), "yes" if inside else "", r.get("year"), r["continent"],
-                   r["us_states"], r["n_sites"] or "", r["n_samples"] or "", r["places"], r["access"], r["source_hint"], r["decision"], r["reason"], r.get("journal"),
+        obs = max(r["n_sites"], r["n_samples"])
+        ws.append([i, r["score"], obs or "not stated", r["n_sites"] or "", r["n_samples"] or "", cost, round(total, 2),
+                   "yes" if inside else "", r.get("year"), r["continent"], r["us_states"], r["places"], r["access"], r["source_hint"], r["decision"], r["reason"], r.get("journal"),
                    r["title"], f"https://doi.org/{r['doi']}"])
     for c in ws[1]:
         c.font = Font(bold=True)
@@ -226,6 +227,15 @@ def main():
     sm.append(["Priority US states (+2)", ", ".join(sorted(gap_states)) or "none given"])
     sm.append(["Papers covered by the budget (fetchable automatically)", n_budget])
     sm.append(["Cost to extract every fetchable candidate (USD)", round(total, 2)])
+    inb = [r for r in ranked if r.get("in_budget")]
+    counted = [max(r["n_sites"], r["n_samples"]) for r in inb if max(r["n_sites"], r["n_samples"])]
+    sm.append(["Within budget: papers whose abstract states a site/sample count", f"{len(counted)} of {len(inb)}"])
+    sm.append(["Within budget: sites/samples stated in those abstracts (sum)", sum(counted)])
+    if counted:
+        med = sorted(counted)[len(counted) // 2]
+        sm.append(["Within budget: median sites/samples per paper (stated)", med])
+        sm.append(["Within budget: rough total incl. papers without a stated count (median x papers)",
+                   sum(counted) + med * (len(inb) - len(counted))])
     sm.append([])
     sm.append(["Candidates by region", "count", "within budget"])
     in_budget = Counter(r["continent"] or "not named in title/abstract" for r in ranked if r.get("in_budget"))
@@ -247,6 +257,7 @@ def main():
     sm.append([])
     sm.append(["Notes"])
     sm.append(["Costs are estimates from test runs (about $0.20-0.50 per paper; Message Batches halve this)."])
+    sm.append(["Observations = the larger of the site and sample counts stated in the abstract; many abstracts state none."])
     sm.append(["Paywalled non-Elsevier papers cost nothing until someone downloads them through the library."])
     sm.append(["Screen decisions are rule-based on title/abstract; 'maybe' papers can be dropped by hand."])
     sm.column_dimensions["A"].width = 62
