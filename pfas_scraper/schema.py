@@ -104,7 +104,11 @@ class LabSchema:
             return self.alias_index[k]
         # strip common decorations: "PFOS (ng/L)", "Σ...", "L-"
         k2 = _key(re.sub(r"\(.*?\)", "", raw))
-        return self.alias_index.get(k2)
+        if k2 in self.alias_index:
+            return self.alias_index[k2]
+        # "ΣPFOS" = total of one compound's isomers (protocol section 2: the reported total)
+        k3 = _key(re.sub(r"^\s*[\u03a3\u2211]\s*", "", re.sub(r"\(.*?\)", "", raw)))
+        return self.alias_index.get(k3)
 
 
 DEFAULT_DB = Path(__file__).resolve().parent.parent / "data_src" / "Data + Data Sources" / "Global PFAS Database.xlsx"
