@@ -92,6 +92,8 @@ def data_size(text: str) -> tuple[int, int]:
         n = int(num.replace(",", "")) if num[0].isdigit() else _WORDNUM[num.lower()]
         if n > 20000 or 1900 <= n <= 2100:   # years and other numbers that are not counts
             continue
+        if n > 1000 and not noun.lower().startswith("sample"):   # "7000 private wells in the region": context, not sites
+            continue
         if noun.lower().startswith("sample"):
             samples = max(samples, n)
         else:
@@ -107,11 +109,24 @@ _OTHER_MATRIX = re.compile(r"\b(tap water|drinking water|potable|bottled water|g
                            r"ocean|coastal|sediments?|soils?|fish|biota|rain\w*|snow)\b", re.I)
 
 
+_OTHER_IN_TITLE = re.compile(r"\b(tap water|drinking water|potable|bottled|groundwater|ground water|wells?|aquifers?|"
+                             r"leachates?|landfills?|foam|fish|biota|sediments?|soils?|wastewater|effluents?|"
+                             r"sludge|biosolids|serum|blood)\b", re.I)
+# papers that are about a method, a compilation or guidelines rather than new field samples
+_NOT_FIELD = re.compile(r"\b(analysis of|analytical|method\w*|workflow|inventory|guidelines?|global|worldwide|"
+                        r"meta-|compil\w+|modell?ing|machine learning|policy|opinion|why)\b", re.I)
+
+
 def matrix_focus(title: str, abstract: str) -> tuple[str, float]:
+    other_title = sorted({m.lower() for m in _OTHER_IN_TITLE.findall(title)})
     if _SURFACE.search(title):
+        if other_title and not re.search(r"\bwaters?\b", title, re.I):   # "PFAS in fish from urban rivers"
+            return "surface water body, but samples: " + ", ".join(other_title[:3]), 0
         return "surface water (title)", 2
-    if _SURFACE.search(abstract):
+    if _SURFACE.search(abstract) and not other_title:
         return "surface water (abstract only)", 1
+    if other_title:   # the title names another matrix: river water, if any, is a side sample
+        return "other: " + ", ".join(other_title[:4]), -3
     other = sorted({m.lower() for m in _OTHER_MATRIX.findall(f"{title} {abstract}")})
     return ("other: " + ", ".join(other[:4])) if other else "unclear", -3
 
@@ -203,6 +218,8 @@ def main():
             continue
         score = 3 if r["decision"] == "include" else 1
         score += matrix_pts
+        r["study_type"] = "method/compilation?" if _NOT_FIELD.search(r["title"] or "") else ""
+        score -= 2 if r["study_type"] else 0
         score += 2 if (r.get("year") or 0) >= 2015 else 0
         score += {"open access": 2, "Elsevier (TDM key)": 1.5}.get(r["access"], 0)
         score += 2 if (cont in priority or r["gap_state"]) else 0
@@ -219,7 +236,7 @@ def main():
     ws = wb.active
     ws.title = "Ranked"
     cols = ["rank", "score", "est_observations", "sites_in_abstract", "samples_in_abstract", "est_cost_usd",
-            "cumulative_usd", "within_budget", "year", "region", "us_states", "matrix", "places_named",
+            "cumulative_usd", "within_budget", "year", "region", "us_states", "matrix", "study_type", "places_named",
             "access", "near_source", "screen", "screen_reason", "journal", "title", "doi"]
     ws.append(cols)
     total, n_budget = 0.0, 0
@@ -230,8 +247,9 @@ def main():
         n_budget += inside and cost > 0
         r["in_budget"] = inside and cost > 0
         obs = max(r["n_sites"], r["n_samples"])
+        obs = f"{obs} (check)" if obs and obs >= 1000 else obs
         ws.append([i, r["score"], obs or "not stated", r["n_sites"] or "", r["n_samples"] or "", cost, round(total, 2),
-                   "yes" if inside else "", r.get("year"), r["continent"], r["us_states"], r["matrix"], r["places"], r["access"], r["source_hint"], r["decision"], r["reason"], r.get("journal"),
+                   "yes" if inside else "", r.get("year"), r["continent"], r["us_states"], r["matrix"], r["study_type"], r["places"], r["access"], r["source_hint"], r["decision"], r["reason"], r.get("journal"),
                    r["title"], f"https://doi.org/{r['doi']}"])
     for c in ws[1]:
         c.font = Font(bold=True)
