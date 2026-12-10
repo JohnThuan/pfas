@@ -14,6 +14,9 @@ Score (higher = extract first), following the extraction protocol's screening pr
                    change with --priority "Asia,Africa,..."); other regions 0
                    US papers in states listed with --priority-states (data gaps) also +2
   near a source    fluorochemical plant, AFFF/firefighting, airport, military, sulfluramid, industrial park +1.5
+  surface water    river/stream/lake/reservoir/estuary in the title +2, only in the abstract +1, nowhere -3
+                   (tap/drinking water, groundwater, wastewater, landfill, sea-only studies sink below the budget
+                   but stay listed; --surface-only moves them to their own sheet)
   how much data    sites (or samples) counted in the abstract: >=50 +2, 20-49 +1.5, 10-19 +1, fewer or unstated 0
 """
 from __future__ import annotations
@@ -96,6 +99,23 @@ def data_size(text: str) -> tuple[int, int]:
     return sites, samples
 
 
+_SURFACE = re.compile(r"\b(rivers?|riverine|streams?|creeks?|brooks?|lakes?|reservoirs?|surface waters?|"
+                      r"tributar(?:y|ies)|watersheds?|catchments?|river basins?|estuar\w*|canals?|ponds?|wetlands?|"
+                      r"freshwaters?)\b", re.I)
+_OTHER_MATRIX = re.compile(r"\b(tap water|drinking water|potable|bottled water|groundwater|ground water|wells?|"
+                           r"wastewater|sewage|effluents?|influents?|leachates?|landfills?|seawater|sea water|marine|"
+                           r"ocean|coastal|sediments?|soils?|fish|biota|rain\w*|snow)\b", re.I)
+
+
+def matrix_focus(title: str, abstract: str) -> tuple[str, float]:
+    if _SURFACE.search(title):
+        return "surface water (title)", 2
+    if _SURFACE.search(abstract):
+        return "surface water (abstract only)", 1
+    other = sorted({m.lower() for m in _OTHER_MATRIX.findall(f"{title} {abstract}")})
+    return ("other: " + ", ".join(other[:4])) if other else "unclear", -3
+
+
 _OA = {"gold", "hybrid", "green", "bronze", "diamond"}
 DEFAULT_PRIORITY = "Asia,Latin America,Canada,Africa,Oceania"
 
@@ -139,6 +159,8 @@ def main():
                     help=f"comma-separated regions scored +2; choose from: {', '.join(CONTINENT)}")
     ap.add_argument("--priority-states", default="",
                     help='comma-separated US states with data gaps, scored +2 like priority regions, e.g. "Texas,Montana"')
+    ap.add_argument("--surface-only", action="store_true",
+                    help="list papers with no surface-water term on their own sheet instead of ranking them")
     ap.add_argument("--out", default="candidates_ranked.xlsx")
     args = ap.parse_args()
     load_dotenv()
@@ -160,7 +182,7 @@ def main():
 
     print("searching OpenAlex (free) ...")
     rows = Discoverer().search(args.query, years=(args.year_from, args.year_to), limit=args.limit)
-    ranked, screened_out, already = [], [], 0
+    ranked, screened_out, not_surface, already = [], [], [], 0
     for r in rows:
         if r["doi"].lower() in done:
             already += 1
@@ -175,7 +197,12 @@ def main():
         if r["decision"] == "exclude":
             screened_out.append(r)
             continue
+        r["matrix"], matrix_pts = matrix_focus(r["title"] or "", r.get("abstract", ""))
+        if args.surface_only and matrix_pts < 0:
+            not_surface.append(r)
+            continue
         score = 3 if r["decision"] == "include" else 1
+        score += matrix_pts
         score += 2 if (r.get("year") or 0) >= 2015 else 0
         score += {"open access": 2, "Elsevier (TDM key)": 1.5}.get(r["access"], 0)
         score += 2 if (cont in priority or r["gap_state"]) else 0
@@ -192,7 +219,7 @@ def main():
     ws = wb.active
     ws.title = "Ranked"
     cols = ["rank", "score", "est_observations", "sites_in_abstract", "samples_in_abstract", "est_cost_usd",
-            "cumulative_usd", "within_budget", "year", "region", "us_states", "places_named",
+            "cumulative_usd", "within_budget", "year", "region", "us_states", "matrix", "places_named",
             "access", "near_source", "screen", "screen_reason", "journal", "title", "doi"]
     ws.append(cols)
     total, n_budget = 0.0, 0
@@ -204,7 +231,7 @@ def main():
         r["in_budget"] = inside and cost > 0
         obs = max(r["n_sites"], r["n_samples"])
         ws.append([i, r["score"], obs or "not stated", r["n_sites"] or "", r["n_samples"] or "", cost, round(total, 2),
-                   "yes" if inside else "", r.get("year"), r["continent"], r["us_states"], r["places"], r["access"], r["source_hint"], r["decision"], r["reason"], r.get("journal"),
+                   "yes" if inside else "", r.get("year"), r["continent"], r["us_states"], r["matrix"], r["places"], r["access"], r["source_hint"], r["decision"], r["reason"], r.get("journal"),
                    r["title"], f"https://doi.org/{r['doi']}"])
     for c in ws[1]:
         c.font = Font(bold=True)
@@ -220,6 +247,8 @@ def main():
     sm.append(["Found in OpenAlex", len(rows)])
     sm.append(["Already in the database (excluded)", already])
     sm.append(["Screened out (no field data: reviews, treatment, exposure, ...)", len(screened_out)])
+    if args.surface_only:
+        sm.append(["Not surface water (own sheet, not costed)", len(not_surface)])
     sm.append(["Candidates ranked", len(ranked)])
     sm.append(["Assumed cost per paper (USD)", args.cost])
     sm.append(["Budget (USD)", args.budget])
@@ -251,6 +280,11 @@ def main():
     for k, v in st_all.most_common():
         sm.append([k + (" (priority)" if k in gap_states else ""), v, st_in[k]])
     sm.append([])
+    sm.append(["Candidates by matrix focus", "count", "within budget"])
+    mx_in = Counter(r["matrix"].split(":")[0] for r in ranked if r.get("in_budget"))
+    for k, v in Counter(r["matrix"].split(":")[0] for r in ranked).most_common():
+        sm.append([k, v, mx_in.get(k, 0)])
+    sm.append([])
     sm.append(["Candidates by access", "count"])
     for k, v in Counter(r["access"] for r in ranked).most_common():
         sm.append([k, v])
@@ -266,8 +300,14 @@ def main():
     so.append(["reason", "year", "journal", "title", "doi"])
     for r in screened_out:
         so.append([r["reason"], r.get("year"), r.get("journal"), r["title"], f"https://doi.org/{r['doi']}"])
+    if not_surface:
+        ns = wb.create_sheet("Not surface water")
+        ns.append(["matrix", "year", "journal", "title", "doi"])
+        for r in not_surface:
+            ns.append([r["matrix"], r.get("year"), r.get("journal"), r["title"], f"https://doi.org/{r['doi']}"])
     wb.save(args.out)
     print(f"{len(rows)} found, {already} already in database, {len(screened_out)} screened out, {len(ranked)} ranked;\n"
+          + (f"{len(not_surface)} not surface water (own sheet); " if args.surface_only else "") +
           f"${args.budget:g} at ${args.cost:.2f}/paper covers the top {n_budget} fetchable papers -> {args.out}")
 
 
