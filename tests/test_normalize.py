@@ -211,3 +211,16 @@ def test_isomer_totals_with_censored_parts():
     out = to_rows({"paper": {"year": 2020}, "sites": [], "measurements": meas, "flags": []}, s, "T 2020")
     got = {r["Sample Name"]: r["PFHxS"] for r in out["rows"]}
     assert got == {k: v[2] for k, v in cases.items()}
+
+
+def test_water_quality_kept_with_pfas_row():
+    from pfas_scraper.tables import expand
+    s = _mini_schema()
+    ext = {"paper": {"year": 2022}, "sites": [], "measurements": [], "flags": [],
+           "value_tables": [{"source": "T1", "unit": "ng/L", "sample_type": "river",
+                             "compounds": ["PFOA", "pH", "TOC (mg/L)", "Temperature (°C)"],
+                             "rows": [{"sample_name": "S1", "values": ["2.81", "7.6", "3.2", "18.5"]}]}]}
+    ext, _ = expand(ext, [], s)
+    out = to_rows(ext, s, "T 2022")
+    r = out["rows"][0]
+    assert (r["PFOA"], r["pH"], r["TOC (mg/L)"], r["Temperature (°C)"], r["Units"]) == ("2.81", "7.6", "3.2", "18.5", "ng/L")

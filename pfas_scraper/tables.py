@@ -152,6 +152,9 @@ def _expand_map(tm: dict, chunks: list[Chunk], schema, template_sites: dict) -> 
             comp_cols.append((j, printed, unit))
         if not comp_cols:
             raise _MapError(f"no compound columns recognised in {chunk.tag}")
+    # co-measured water quality (pH, TOC, DOC, TSS, temperature ...): unit only from its own header
+    wq_cols = [(j, *_split_header(header[j])) for j in (col(n) for n in tm.get("water_quality_columns") or [])
+               if j is not None and j not in meta_cols]
 
     zero_nd = tm.get("zero_means") == "non-detect"
     src = tm.get("source") or ""
@@ -172,6 +175,8 @@ def _expand_map(tm: dict, chunks: list[Chunk], schema, template_sites: dict) -> 
             vals = [(cell(r, c_comp), cell(r, c_val), cell(r, c_unit) or tm.get("unit"))]
         else:
             vals = [(name, cell(r, j), tm.get("unit") or hunit or cell(r, c_unit)) for j, name, hunit in comp_cols]
+        if layout != "long":
+            vals += [(name, cell(r, j), hunit or "") for j, name, hunit in wq_cols]
         if not any(_is_value(v) for _, v, _ in vals):
             continue   # sub-header, notes or blank row
         name = cell(r, c_name) if c_name is not None else fixed_name

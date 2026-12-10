@@ -36,6 +36,7 @@ Rules:
 8. Sampling date is essential (the model is daily): give the most specific date printed for each sample (a day if printed, else month and year, else the study period). If the paper prints a per-compound table of detection limits (LOD/MDL/LOQ/MQL), record it in lods.
 9. Use the flags list for anything a human reviewer must check: data only in figures, units that look wrong, sites without coordinates, values you were unsure how to align to sites.
 10. Set paper.data_origin: "primary" if the authors collected and analyzed these samples themselves; "compiled" if the values are taken from other published studies (reviews, meta-analyses, national compilations); "modelled" if they are model outputs. For compiled or modelled papers, still record what is printed, but say so.
+10b. Also record water-quality parameters measured on the same samples (pH, TOC, DOC, suspended sediment/TSS/SPM, temperature, conductivity, salinity, dissolved oxygen, turbidity): include them as extra columns in value_tables with the unit in the column name (e.g. "TOC (mg/L)", "Temperature (°C)"), or for spreadsheets list their headers in table_maps.water_quality_columns. Copy values as printed.
 11. Never geocode. If a site is only named (a city, a river, a plant) or only shown on a map, leave latitude/longitude empty and describe its location from the text in flags. Never use a river or city centroid. Record the coordinate system when printed (UTM zone, national grid, GCJ-02) in flags, and flag sites at or near military bases and drinking-water intakes.
 11b. Dates: if a date could be read as MM/DD or DD/MM, say in flags which reading the text supports (e.g. "sampled in September 2016"). Fiscal years and seasons go in flags, not as dates.
 12. Be complete. Every cell of a per-sample table counts, including non-detects: a dataset that keeps only detected values is biased and unusable. Never skip cells "for brevity". To keep output short, copy per-sample concentration tables printed in the text as value_tables: list the compound columns once, then one row per sample with its values in the same order, every cell verbatim ("0.380", "ND", "<0.05", "-", ""). Use measurements only for values that are not in such a table. Write value_tables before sites. Keep each source short (e.g. "Table S2").
@@ -158,6 +159,8 @@ TOOL = {
                         "value_column": {"type": "string", "description": "long only"},
                         "unit": {"type": "string", "description": "unit for every value, if not in the headers"},
                         "unit_column": {"type": "string"},
+                        "water_quality_columns": {"type": "array", "items": {"type": "string"},
+                                                  "description": "headers of pH, TOC, DOC, TSS, temperature, conductivity, salinity, DO columns, as printed"},
                         "zero_means": {"type": "string", "enum": ["zero", "non-detect", "unclear"],
                                        "description": "what a 0 in a value cell means, per the paper"},
                         "source": {"type": "string", "description": "e.g. 'SI Table S4'"},

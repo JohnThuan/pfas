@@ -146,6 +146,44 @@ def _iso_part(v):
         return None
 
 
+# Water quality measured on the same samples (template: pH, TOC (mg/L), DOC (mg/L), Suspended Sediment;
+# others become extra columns named with their unit). Values are kept as printed; no PFAS unit conversion.
+_WQ = [
+    (r"ph", "pH", None),
+    (r"toc|total organic carbon", "TOC", "mg/L"),
+    (r"doc|dissolved organic carbon", "DOC", "mg/L"),
+    (r"tss|ss|spm|suspended (?:sediments?|solids|particulate matter)", "Suspended Sediment", None),
+    (r"t|temp|temperature|water temperature", "Temperature", None),
+    (r"ec|spc|conductivity|specific conductance|electrical conductivity", "Conductivity", None),
+    (r"salinity|sal", "Salinity", None),
+    (r"do|dissolved oxygen", "Dissolved oxygen", None),
+    (r"turbidity", "Turbidity", None),
+]
+_WQ = [(re.compile(rf"^(?:{rx})$", re.I), label, unit) for rx, label, unit in _WQ]
+
+
+def water_quality_column(name: str | None, unit: str | None) -> str | None:
+    """'TOC (mg/L)', unit 'mg/L' -> 'TOC (mg/L)'; 'Temperature', '°C' -> 'Temperature (°C)'; PFAS -> None."""
+    if not name:
+        return None
+    m = re.match(r"^\s*(.*?)\s*(?:\(([^)]*)\))?\s*$", str(name))
+    base, unit_in_name = m.group(1), m.group(2)
+    u = (unit_in_name or unit or "").strip()
+    if u and not unit_in_name and norm_unit(u)[1] is not None and norm_unit(u)[1] <= 1:
+        u = ""   # ng/L, pg/L, ng/g: the PFAS table's unit, not this parameter's (µg/L, mg/L are kept)
+    for rx, label, template_unit in _WQ:
+        if rx.match(base.strip()):
+            if label == "pH":
+                return "pH"
+            if template_unit:
+                ok = not u or re.fullmatch(r"mg\s*(?:c\s*)?/\s*l|mg\s*c?\s*l-1|ppm", u, re.I)
+                return f"{label} ({template_unit})" if ok else f"{label} ({u})"
+            if label == "Suspended Sediment":
+                return "Suspended Sediment" if not u else f"Suspended Sediment ({u})"
+            return f"{label} ({u})" if u else label
+    return None
+
+
 def _fmt_num(x: float):
     r = float(f"{x:.10g}")
     return int(r) if r.is_integer() and abs(r) < 1e15 else r
@@ -356,7 +394,12 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
     unknown_compounds: set[str] = set()
     bracketed: dict[str, int] = defaultdict(int)
     extra_cols: list[str] = []   # protocol section 2: compounds not in the template, after Suspended Sediment
+    wq_values: list[tuple[dict, str]] = []
     for m in extraction.get("measurements", []):
+        wq_col = None if schema.canonical_compound(m["compound"]) else water_quality_column(m["compound"], m.get("unit"))
+        if wq_col:
+            wq_values.append((m, wq_col))
+            continue
         comp = schema.canonical_compound(m["compound"])
         if comp is None:
             comp = re.sub(r"\s+", " ", str(m["compound"]).strip())
@@ -486,7 +529,28 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
                        "issue": f"BRACKETED: {n} {comp} value(s) printed in brackets (usually between LOD and LOQ); "
                                 "entered as the number, check the paper's footnote"})
 
-    out_cols = list(schema.columns) + ["Water Body"] + extra_cols
+    # water quality goes onto the PFAS rows of the same sample (it has no PFAS unit of its own)
+    wq_cols: list[str] = []
+    wq_orphans = 0
+    for m, col in wq_values:
+        k, mtype = _skey(m["sample_name"]), norm_sample_type(m.get("sample_type"))
+        targets = [r for (name, t), r in rows.items() if _skey(name) == k and (mtype is None or t == mtype)]
+        if not targets:
+            wq_orphans += 1
+            continue
+        v = str(m.get("value", "")).strip()
+        if v in ("", "-", "—", "NA", "n.a."):
+            continue
+        for r in targets:
+            r[col] = v
+        if col not in schema.columns and col not in wq_cols:
+            wq_cols.append(col)
+    if wq_values:
+        issues.append({"level": "info", "sample": "*", "source": None,
+                       "issue": f"WATER_QUALITY: {len(wq_values) - wq_orphans} values kept "
+                                f"({', '.join(sorted({c for _, c in wq_values}))})"
+                                + (f"; {wq_orphans} for samples without PFAS values not kept" if wq_orphans else "")})
+    out_cols = list(schema.columns) + ["Water Body"] + wq_cols + extra_cols
     n_china = sum(1 for r in rows.values() if r.get("Latitude") is not None) if china else 0
     if n_china:   # one note per paper, not one per row
         issues.append({"level": "review", "sample": "*", "source": None,
