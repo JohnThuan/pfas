@@ -228,17 +228,27 @@ class AnthropicBackend:
         self.model = model or os.environ.get("PFAS_MODEL", "claude-sonnet-5-5")
         self.max_tokens = max_tokens or int(os.environ.get("PFAS_MAX_TOKENS", "32000"))
 
-    def extract(self, paper_id: str, chunks: list[Chunk]) -> dict:
+    def _call(self, paper_id: str, chunks: list[Chunk], max_tokens: int):
         # Streaming because big SI tables can produce long tool inputs.
         with self.client.messages.stream(
             model=self.model,
-            max_tokens=self.max_tokens,
+            max_tokens=max_tokens,
             system=SYSTEM_PROMPT,
             tools=[TOOL],
             tool_choice={"type": "auto"},
             messages=[{"role": "user", "content": build_user_message(paper_id, chunks)}],
         ) as stream:
-            msg = stream.get_final_message()
+            return stream.get_final_message()
+
+    def extract(self, paper_id: str, chunks: list[Chunk]) -> dict:
+        msg = self._call(paper_id, chunks, self.max_tokens)
+        # Large studies: if the output hit the cap, retry once with the ceiling
+        # instead of giving up. Only generated tokens are billed, so a high cap
+        # costs nothing on small papers; the wasted part is the first attempt.
+        ceiling = int(os.environ.get("PFAS_MAX_TOKENS_CEILING", "64000"))
+        if msg.stop_reason == "max_tokens" and ceiling > self.max_tokens:
+            print(f"{paper_id}: hit {self.max_tokens} output tokens, retrying with {ceiling}")
+            msg = self._call(paper_id, chunks, ceiling)
         for block in msg.content:
             if block.type == "tool_use":
                 out = dict(block.input)
