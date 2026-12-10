@@ -6,6 +6,9 @@ From ~/pfas_scraper (pfas_scraper env active):
     python tools/rank_candidates.py --budget 200 --cost 0.30 --year-from 2010 --exclude-dois done_dois.txt
 Writes candidates_ranked.xlsx: "Ranked" (spend order, cumulative cost), "Summary", "Screened out".
 
+Papers you already want (--include-dois file: one "doi, optional note" per line) go to the top as
+"requested", even if the search or the screen would not have picked them.
+
 Score (higher = extract first), following the extraction protocol's screening priorities (section 11):
   screen decision  include +3, maybe +1 (excluded papers are listed separately, never costed)
   sampling era     published 2015 or later +2 (the model trains on 2015 onward first)
@@ -176,6 +179,7 @@ def main():
                     help='comma-separated US states with data gaps, scored +2 like priority regions, e.g. "Texas,Montana"')
     ap.add_argument("--surface-only", action="store_true",
                     help="list papers with no surface-water term on their own sheet instead of ranking them")
+    ap.add_argument("--include-dois", help='file of DOIs to put first, one per line: "10.xxxx/yyyy, optional note"')
     ap.add_argument("--out", default="candidates_ranked.xlsx")
     args = ap.parse_args()
     load_dotenv()
@@ -195,11 +199,38 @@ def main():
             if m:
                 done.add(m.group(0).rstrip(",;\"'").lower())
 
+    requested: dict[str, str] = {}
+    if args.include_dois:
+        for line in Path(args.include_dois).read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = re.search(r"10\.\d{4,9}/[^\s,;]+", line)
+            if m:
+                requested[m.group(0).rstrip(".").lower()] = line[m.end():].strip(" ,;\t")
+
     print("searching OpenAlex (free) ...")
-    rows = Discoverer().search(args.query, years=(args.year_from, args.year_to), limit=args.limit)
+    disc = Discoverer()
+    rows = disc.search(args.query, years=(args.year_from, args.year_to), limit=args.limit)
+    missing = [d for d in requested if d not in {r["doi"].lower() for r in rows}]
+    if missing:   # requested papers the search did not return: look them up directly
+        from pfas_scraper.discover import abstract_text, screen
+        for i in range(0, len(missing), 50):
+            j = disc._get({"filter": "doi:" + "|".join(missing[i:i + 50]), "per-page": 50,
+                           "select": "doi,title,publication_year,open_access,ids,abstract_inverted_index,primary_location"})
+            for w in j.get("results", []):
+                title, abstract = w.get("title") or "", abstract_text(w.get("abstract_inverted_index"))
+                journal = ((w.get("primary_location") or {}).get("source") or {}).get("display_name", "") or ""
+                decision, reason = screen(title, abstract, journal)
+                rows.append({"doi": (w.get("doi") or "").replace("https://doi.org/", ""), "title": title,
+                             "year": w.get("publication_year"), "abstract": abstract, "journal": journal,
+                             "oa_status": (w.get("open_access") or {}).get("oa_status", ""),
+                             "has_pmcid": bool((w.get("ids") or {}).get("pmcid")), "decision": decision, "reason": reason})
+        found = {r["doi"].lower() for r in rows}
+        for d in missing:
+            if d not in found:
+                print(f"note: requested DOI not found in OpenAlex: {d}")
     ranked, screened_out, not_surface, already = [], [], [], 0
     for r in rows:
-        if r["doi"].lower() in done:
+        r["requested"] = requested.get(r["doi"].lower())
+        if r["doi"].lower() in done and r["requested"] is None:
             already += 1
             continue
         places, cont = where(f"{r['title']} {r.get('abstract', '')}")
@@ -209,11 +240,11 @@ def main():
         r.update(places=places, continent=cont, access=access(r), us_states=", ".join(states),
                  gap_state=bool(gap_states & set(states)),
                  source_hint=", ".join(sorted({m.lower() for m in _SOURCE.findall(f"{r['title']} {r.get('abstract', '')}")})))
-        if r["decision"] == "exclude":
+        if r["decision"] == "exclude" and r["requested"] is None:
             screened_out.append(r)
             continue
         r["matrix"], matrix_pts = matrix_focus(r["title"] or "", r.get("abstract", ""))
-        if args.surface_only and matrix_pts < 0:
+        if args.surface_only and matrix_pts < 0 and r["requested"] is None:
             not_surface.append(r)
             continue
         score = 3 if r["decision"] == "include" else 1
@@ -226,7 +257,7 @@ def main():
         score += 1.5 if r["source_hint"] else 0
         size = max(r["n_sites"], r["n_samples"])   # sites and samples weigh the same: one site sampled 100x is time-series data
         score += 2 if size >= 50 else 1.5 if size >= 20 else 1 if size >= 10 else 0
-        r["score"] = score
+        r["score"] = score + (100 if r["requested"] is not None else 0)   # requested papers first
         ranked.append(r)
     ranked.sort(key=lambda r: (-r["score"], -(r.get("year") or 0)))
 
@@ -235,7 +266,7 @@ def main():
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Ranked"
-    cols = ["rank", "score", "est_observations", "sites_in_abstract", "samples_in_abstract", "est_cost_usd",
+    cols = ["rank", "score", "requested", "est_observations", "sites_in_abstract", "samples_in_abstract", "est_cost_usd",
             "cumulative_usd", "within_budget", "year", "region", "us_states", "matrix", "study_type", "places_named",
             "access", "near_source", "screen", "screen_reason", "journal", "title", "doi"]
     ws.append(cols)
@@ -248,7 +279,8 @@ def main():
         r["in_budget"] = inside and cost > 0
         obs = max(r["n_sites"], r["n_samples"])
         obs = f"{obs} (check)" if obs and obs >= 1000 else obs
-        ws.append([i, r["score"], obs or "not stated", r["n_sites"] or "", r["n_samples"] or "", cost, round(total, 2),
+        req = r.get("requested")
+        ws.append([i, r["score"], ("yes" + (f": {req}" if req else "")) if req is not None else "", obs or "not stated", r["n_sites"] or "", r["n_samples"] or "", cost, round(total, 2),
                    "yes" if inside else "", r.get("year"), r["continent"], r["us_states"], r["matrix"], r["study_type"], r["places"], r["access"], r["source_hint"], r["decision"], r["reason"], r.get("journal"),
                    r["title"], f"https://doi.org/{r['doi']}"])
     for c in ws[1]:
@@ -267,6 +299,7 @@ def main():
     sm.append(["Screened out (no field data: reviews, treatment, exposure, ...)", len(screened_out)])
     if args.surface_only:
         sm.append(["Not surface water (own sheet, not costed)", len(not_surface)])
+    sm.append(["Requested papers (listed first)", sum(r.get("requested") is not None for r in ranked)])
     sm.append(["Candidates ranked", len(ranked)])
     sm.append(["Assumed cost per paper (USD)", args.cost])
     sm.append(["Budget (USD)", args.budget])

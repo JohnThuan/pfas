@@ -1,2 +1,6 @@
 10.1016/j.chemosphere.2023.139537, Zhang 2023 Shaying River Basin China: 29 sites
 10.1016/j.cscee.2025.101297, Chuiprasert 2025 Thailand: 15 sites; sampling month only
+10.1016/j.rineng.2026.113614, requested
+10.1007/s11270-026-10176-1, requested
+10.1007/s00244-021-00837-z, requested
+10.1016/j.hazadv.2026.101456, requested
