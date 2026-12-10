@@ -25,8 +25,16 @@ CENSORED = re.compile(r"^(nd|nf|n\.d\.?|bdl|<.*|not detected)$", re.I)
 KIND_LABEL = {"num": "numeric", "cen": "censored", "txt": "text"}
 
 
+_SITE_PREFIX = re.compile(r"^(?:SITES?|STATIONS?|STNS?|STS?|SAMPLES?|SAMPLINGSITES?|POINTS?|PTS?|S)(?=\d)")
+
+
 def _skey(name) -> str:
-    return re.sub(r"[\s_\-()\[\]]+", "", str(name)).upper()
+    """'Site 1', 'S1', 'Station 1', '1' -> '1': papers and hand sheets label the same site differently."""
+    if isinstance(name, float) and name.is_integer():   # Excel stores site "1" as 1.0
+        name = int(name)
+    name = re.sub(r"^(\d+)\.0$", r"\1", str(name).strip())
+    k = re.sub(r"[\s_\-()\[\]#.]+", "", name).upper()
+    return _SITE_PREFIX.sub("", k)
 
 
 def _cell(v):
@@ -79,6 +87,14 @@ def _date_key(v) -> str | None:
 
 def score(pred_rows: list[dict], gold_rows: list[dict], schema: LabSchema,
           zero_is_nd: bool = False) -> dict:
+    # compare only the matrices the hand sheet covers (e.g. water only); other matrices are reported, not scored
+    gold_types = {g.get("Sample Type") for g in gold_rows if g.get("Sample Type")}
+    # a row in another matrix is set aside only when the same sample also has a row in a gold matrix
+    # (water + sediment from one site); a bay site the sheet calls Surface Water is still compared
+    in_gold_type = {_skey(p["Sample Name"]) for p in pred_rows if p.get("Sample Type") in gold_types}
+    other_matrix = [p for p in pred_rows if gold_types and p.get("Sample Type") not in gold_types
+                    and _skey(p["Sample Name"]) in in_gold_type]
+    pred_rows = [p for p in pred_rows if p not in other_matrix]
     gold_names = [_skey(g["Sample Name"]) for g in gold_rows]
     use_type = len(set(gold_names)) < len(gold_names)
     # time series: the lab repeats the site name on every date, the scraper suffixes the date
@@ -176,6 +192,7 @@ def score(pred_rows: list[dict], gold_rows: list[dict], schema: LabSchema,
     strict_den = compared + cells["missing"]
     return {
         "gold_rows": len(gold_rows), "pred_rows": len(pred_rows), "matched_rows": matched_pairs,
+        "other_matrix_rows": len(other_matrix), "other_matrix_types": sorted({str(p.get("Sample Type")) for p in other_matrix}),
         "row_recall": matched_pairs / max(len(gold_rows), 1),
         "coord_accuracy": coord_ok / coord_n if coord_n else None, "coords_compared": coord_n,
         "cells": cells, "cell_breakdown": by_kind, "value_accuracy": cells["match"] / compared if compared else None,

@@ -26,17 +26,20 @@ SYSTEM_PROMPT = """You extract PFAS environmental monitoring data from scientifi
 
 Rules:
 1. Only report numbers that are printed in the provided text. Never estimate, average, read values off a figure, or fill gaps from general knowledge. If a value is missing, leave it out.
-2. Copy concentration values EXACTLY as printed, including censoring markers: "0.38", "ND", "<LOQ", "<0.05", "n.d.", "<MQL". Do not convert units.
-3. Extract per-sample (per-site) values only. Skip summary rows (min/max/mean/median/sum/detection frequency) and skip totals like ΣPFAS.
+2. Copy concentration values EXACTLY as printed, including censoring markers and trailing zeros: "0.380", "ND", "<LOQ", "<0.05", "n.d.", "<MQL", ">250". A printed 0 is copied as 0, not as ND. Do not convert units. Give the unit with its basis when printed (e.g. "ng/g dw", "ng/g ww").
+3. Extract per-sample (per-site) values only. Skip summary rows (min/max/mean/median/sum/detection frequency) and skip totals like ΣPFAS. If a table already replaced non-detects with LOD/2 or similar and another table shows the raw "ND"/"<" values, extract from the raw table and say which in flags.
+3b. Record every PFAS the paper measures, including ones outside the usual list (e.g. HFPO-TA, 6:2 diPAP), with the compound name as printed. Isomers: record the total when printed; if only linear and branched forms are printed, record each under its printed name (e.g. "L-PFOS", "br-PFOS"). Never record a linear value as the total.
 4. Sites: give every sampling site you can identify with its sample name exactly as printed. Give coordinates exactly as printed (decimal, or degrees-minutes-seconds text); do not invent coordinates for sites that have none.
-5. Sample type must be one of: Surface Water, Ground Water, Tap Water, Waste Water (Unsepecified), Ocean_Marine_or_Sea, Sediment or Soil, Rain Water, Snow, Landfill Leachate, Fish Tissue, Other. Rivers, lakes, streams, reservoirs and estuaries are Surface Water. Seawater is Ocean_Marine_or_Sea. Drinking water is Tap Water. Any wastewater (influent or effluent) is Waste Water (Unsepecified).
-6. If one site was sampled at multiple times or in multiple media, use separate sample entries. Different media: same sample_name, different sample_type. Different sampling events: append an underscore suffix in the lab's convention, e.g. "LVW2_winter", "LVW2_summer", "S3_2018".
+5. Sample type must be one of: Surface Water, Ground Water, Tap Water, Waste Water Effluent, Waste Water Influent, Waste Water (Unsepecified), Ocean_Marine_or_Sea, Sediment or Soil, Rain Water, Snow, Landfill Leachate, Fish Tissue, Other. Rivers, streams, canals, lakes, ponds and reservoirs are Surface Water. Sea water, estuarine, tidal or brackish water, bays and coastal water are Ocean_Marine_or_Sea; a site the paper calls a river stays Surface Water even if saline (say so in flags). Wells, boreholes and springs described as groundwater are Ground Water. Drinking water is Tap Water. WWTP or industrial effluent is Waste Water Effluent; raw sewage is Waste Water Influent; Waste Water (Unsepecified) only when the paper does not say which. All biota (fish, shellfish, birds, eggs) is Fish Tissue, with species and tissue in water_body or the sample name. Suspended particulate matter, pore water, sludge and dust are Other.
+6. One entry per sample (one place, one date); never average replicates, duplicates or repeat visits. Different media: same sample_name, different sample_type. Different sampling events: append an underscore suffix in the lab's convention, e.g. "LVW2_winter", "LVW2_summer", "S3_2018". Replicates of the same sample: "S3_rep2", "S3_rep3". Put the waterbody name (river, lake) in water_body.
 7. Every site and measurement must cite its source: the [chunk tag] it came from plus the table/figure label (e.g. "SI p2, Table S2").
 8. Sampling date is essential (the model is daily): give the most specific date printed for each sample (a day if printed, else month and year, else the study period). If the paper prints a per-compound table of detection limits (LOD/MDL/LOQ/MQL), record it in lods.
 9. Use the flags list for anything a human reviewer must check: data only in figures, units that look wrong, sites without coordinates, values you were unsure how to align to sites.
 10. Set paper.data_origin: "primary" if the authors collected and analyzed these samples themselves; "compiled" if the values are taken from other published studies (reviews, meta-analyses, national compilations); "modelled" if they are model outputs. For compiled or modelled papers, still record what is printed, but say so.
-11. Never geocode. If a site is only named (a city, a river, a plant) or only shown on a map, leave latitude/longitude empty.
-12. Be complete. Every cell of a per-sample table counts, including non-detects: a dataset that keeps only detected values is biased and unusable. Never skip cells "for brevity". To keep output short, record a sample's non-detect cells as ONE non_detects entry listing those compounds, instead of one measurement each. Cells that mean "not analyzed" (blank, "-", "NA", "n.a.") are not non-detects: leave them out.
+10b. Also record water-quality parameters measured on the same samples (pH, TOC, DOC, suspended sediment/TSS/SPM, temperature, conductivity, salinity, dissolved oxygen, turbidity): include them as extra columns in value_tables with the unit in the column name (e.g. "TOC (mg/L)", "Temperature (°C)"), or for spreadsheets list their headers in table_maps.water_quality_columns. Copy values as printed.
+11. Never geocode. If a site is only named (a city, a river, a plant) or only shown on a map, leave latitude/longitude empty and describe its location from the text in flags. Never use a river or city centroid. Record the coordinate system when printed (UTM zone, national grid, GCJ-02) in flags, and flag sites at or near military bases and drinking-water intakes.
+11b. Dates: if a date could be read as MM/DD or DD/MM, say in flags which reading the text supports (e.g. "sampled in September 2016"). Fiscal years and seasons go in flags, not as dates.
+12. Be complete. Every cell of a per-sample table counts, including non-detects: a dataset that keeps only detected values is biased and unusable. Never skip cells "for brevity". To keep output short, copy per-sample concentration tables printed in the text as value_tables: list the compound columns once, then one row per sample with its values in the same order, every cell verbatim ("0.380", "ND", "<0.05", "-", ""). Use measurements only for values that are not in such a table. Write value_tables before sites. Keep each source short (e.g. "Table S2").
 13. Spreadsheet data ([sheet: ...] chunks, given as CSV) with more than about 10 samples: do NOT transcribe the cells. Describe the table in table_maps instead and the code will read every cell. Large sheets are shown truncated for this reason; a table map still covers all rows. Sites that a table map covers need no entry in sites unless the coordinates come from somewhere else (then give one site per sample name in the map, or one site named like the map's fixed sample_name)."""
 
 TOOL = {
@@ -50,7 +53,7 @@ TOOL = {
                 "properties": {
                     "first_author": {"type": "string"},
                     "year": {"type": "integer"},
-                    "analysis_method": {"type": "string", "description": "e.g. 'EPA 1633', 'SPE + LC-MS/MS'"},
+                    "analysis_method": {"type": "string", "description": "the standard cited, as written (e.g. 'EPA 1633', 'ISO 21675', 'DIN 38407-42', 'EN 17892', 'ASTM D7979'), else the technique (e.g. 'SPE + LC-MS/MS')"},
                     "sampling_period_text": {"type": "string", "description": "sampling dates as printed, e.g. 'April 2019'"},
                     "country": {"type": "string"},
                     "state_or_region": {"type": "string", "description": "state, province or river basin, if given"},
@@ -106,6 +109,31 @@ TOOL = {
                     "required": ["sample_name", "compounds", "value", "unit", "source"],
                 },
             },
+            "value_tables": {
+                "type": "array",
+                "description": "Per-sample concentration tables printed in the text, copied compactly: compounds once, one row of values per sample.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "source": {"type": "string", "description": "e.g. 'Table S2'"},
+                        "unit": {"type": "string", "description": "e.g. 'ng/L', 'ng/g dw'"},
+                        "sample_type": {"type": "string", "description": "for the whole table, unless a row gives its own"},
+                        "compounds": {"type": "array", "items": {"type": "string"},
+                                      "description": "column headers as printed, in order"},
+                        "rows": {"type": "array", "items": {
+                            "type": "object",
+                            "properties": {
+                                "sample_name": {"type": "string"},
+                                "sample_type": {"type": "string"},
+                                "values": {"type": "array", "items": {"type": "string"},
+                                           "description": "verbatim, same order and length as compounds"},
+                            },
+                            "required": ["sample_name", "values"],
+                        }},
+                    },
+                    "required": ["source", "unit", "compounds", "rows"],
+                },
+            },
             "table_maps": {
                 "type": "array",
                 "description": "Spreadsheet tables the code should read cell by cell. One entry per table.",
@@ -131,6 +159,8 @@ TOOL = {
                         "value_column": {"type": "string", "description": "long only"},
                         "unit": {"type": "string", "description": "unit for every value, if not in the headers"},
                         "unit_column": {"type": "string"},
+                        "water_quality_columns": {"type": "array", "items": {"type": "string"},
+                                                  "description": "headers of pH, TOC, DOC, TSS, temperature, conductivity, salinity, DO columns, as printed"},
                         "zero_means": {"type": "string", "enum": ["zero", "non-detect", "unclear"],
                                        "description": "what a 0 in a value cell means, per the paper"},
                         "source": {"type": "string", "description": "e.g. 'SI Table S4'"},
@@ -147,7 +177,7 @@ TOOL = {
                         "compound": {"type": "string"},
                         "lod": {"type": "string", "description": "LOD or MDL, verbatim number"},
                         "loq": {"type": "string", "description": "LOQ, MQL or reporting limit, verbatim number"},
-                        "unit": {"type": "string"},
+                        "unit": {"type": "string", "description": "as printed in the table, its header or its caption, e.g. 'ng/L'"},
                         "sample_type": {"type": "string"},
                         "source": {"type": "string"},
                     },
@@ -161,8 +191,8 @@ TOOL = {
 }
 
 
-SHEET_PREVIEW_ROWS = 40
-SHEET_TAIL_ROWS = 12   # footnotes ("ND = 0", units) usually sit under the data
+SHEET_PREVIEW_ROWS = 20
+SHEET_TAIL_ROWS = 8   # footnotes ("ND = 0", units) usually sit under the data
 
 
 def _preview(text: str) -> str:
@@ -198,17 +228,27 @@ class AnthropicBackend:
         self.model = model or os.environ.get("PFAS_MODEL", "claude-sonnet-5-5")
         self.max_tokens = max_tokens or int(os.environ.get("PFAS_MAX_TOKENS", "32000"))
 
-    def extract(self, paper_id: str, chunks: list[Chunk]) -> dict:
+    def _call(self, paper_id: str, chunks: list[Chunk], max_tokens: int):
         # Streaming because big SI tables can produce long tool inputs.
         with self.client.messages.stream(
             model=self.model,
-            max_tokens=self.max_tokens,
+            max_tokens=max_tokens,
             system=SYSTEM_PROMPT,
             tools=[TOOL],
             tool_choice={"type": "auto"},
             messages=[{"role": "user", "content": build_user_message(paper_id, chunks)}],
         ) as stream:
-            msg = stream.get_final_message()
+            return stream.get_final_message()
+
+    def extract(self, paper_id: str, chunks: list[Chunk]) -> dict:
+        msg = self._call(paper_id, chunks, self.max_tokens)
+        # Large studies: if the output hit the cap, retry once with the ceiling
+        # instead of giving up. Only generated tokens are billed, so a high cap
+        # costs nothing on small papers; the wasted part is the first attempt.
+        ceiling = int(os.environ.get("PFAS_MAX_TOKENS_CEILING", "64000"))
+        if msg.stop_reason == "max_tokens" and ceiling > self.max_tokens:
+            print(f"{paper_id}: hit {self.max_tokens} output tokens, retrying with {ceiling}")
+            msg = self._call(paper_id, chunks, ceiling)
         for block in msg.content:
             if block.type == "tool_use":
                 out = dict(block.input)

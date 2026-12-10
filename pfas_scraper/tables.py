@@ -152,6 +152,9 @@ def _expand_map(tm: dict, chunks: list[Chunk], schema, template_sites: dict) -> 
             comp_cols.append((j, printed, unit))
         if not comp_cols:
             raise _MapError(f"no compound columns recognised in {chunk.tag}")
+    # co-measured water quality (pH, TOC, DOC, TSS, temperature ...): unit only from its own header
+    wq_cols = [(j, *_split_header(header[j])) for j in (col(n) for n in tm.get("water_quality_columns") or [])
+               if j is not None and j not in meta_cols]
 
     zero_nd = tm.get("zero_means") == "non-detect"
     src = tm.get("source") or ""
@@ -172,6 +175,8 @@ def _expand_map(tm: dict, chunks: list[Chunk], schema, template_sites: dict) -> 
             vals = [(cell(r, c_comp), cell(r, c_val), cell(r, c_unit) or tm.get("unit"))]
         else:
             vals = [(name, cell(r, j), tm.get("unit") or hunit or cell(r, c_unit)) for j, name, hunit in comp_cols]
+        if layout != "long":
+            vals += [(name, cell(r, j), hunit or "") for j, name, hunit in wq_cols]
         if not any(_is_value(v) for _, v, _ in vals):
             continue   # sub-header, notes or blank row
         name = cell(r, c_name) if c_name is not None else fixed_name
@@ -222,11 +227,27 @@ def _expand_map(tm: dict, chunks: list[Chunk], schema, template_sites: dict) -> 
 
 
 def expand(extraction: dict, chunks: list[Chunk], schema) -> tuple[dict, list[dict]]:
-    """-> (extraction with non_detects + table_maps turned into sites/measurements, issues)."""
+    """-> (extraction with value_tables + non_detects + table_maps turned into sites/measurements, issues)."""
     ext = copy.deepcopy(extraction)
     issues: list[dict] = []
     meas = ext.setdefault("measurements", [])
     sites = ext.setdefault("sites", [])
+
+    # value_tables: compact copies of printed tables (compounds once, a row of values per sample)
+    for vt in ext.get("value_tables", []) or []:
+        comps = vt.get("compounds") or []
+        for row in vt.get("rows", []) or []:
+            vals = row.get("values") or []
+            if len(vals) != len(comps):
+                issues.append({"level": "error", "sample": row.get("sample_name"), "source": vt.get("source"),
+                               "issue": f"VALUE_TABLE_ROW: {len(vals)} values for {len(comps)} compounds; row NOT extracted"})
+                continue
+            for comp, v in zip(comps, vals):
+                if v is None or str(v).strip() in ("", "-", "—", "–", "NA", "n.a.", "N/A"):
+                    continue   # not analysed
+                meas.append({"sample_name": row.get("sample_name"),
+                             "sample_type": row.get("sample_type") or vt.get("sample_type"),
+                             "compound": comp, "value": str(v), "unit": vt.get("unit"), "source": vt.get("source")})
 
     have = {(_skey(m.get("sample_name")), str(m.get("compound")).strip().upper()) for m in meas}
     for nd in ext.get("non_detects", []) or []:

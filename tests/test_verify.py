@@ -42,9 +42,9 @@ def test_ground_flags_invented_values_and_geocoded_sites():
 
 
 def test_decimal_commas():
-    assert norm_value("0,078", 1.0) == (0.078, None)
-    assert norm_value("12,5", 1.0) == (12.5, None)
+    assert norm_value("0,078", 1.0) == ("0.078", None)
+    assert norm_value("12,5", 1.0) == ("12.5", None)
     assert norm_value("<0,05", 1.0) == ("<0.05", None)
-    assert norm_value("12,345.6", 1.0) == (12345.6, None)
-    assert norm_value("1,234,567", 1.0) == (1234567, None)
+    assert norm_value("12,345.6", 1.0) == ("12345.6", None)
+    assert norm_value("1,234,567", 1.0) == ("1234567", None)
     assert norm_value("1,234", 1.0)[0] is None   # ambiguous: refused, not guessed
