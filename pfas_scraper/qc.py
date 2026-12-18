@@ -15,9 +15,10 @@ import re
 # matrix because the paper's medium was not mapped.
 _AQUEOUS = {
     "Surface Water", "Ground Water", "Tap Water", "Ocean_Marine_or_Sea",
-    "Rain Water", "Snow", "Waste Water (Unsepecified)", "Landfill Leachate",
+    "Rain Water", "Snow", "Waste Water (Unsepecified)", "Waste Water Effluent", "Waste Water Influent",
+    "Landfill Leachate",
 }
-_IMPACTED = {"Waste Water (Unsepecified)", "Landfill Leachate"}
+_IMPACTED = {"Waste Water (Unsepecified)", "Waste Water Effluent", "Waste Water Influent", "Landfill Leachate"}
 _SOLIDS = {"Sediment or Soil", "Fish Tissue"}
 
 # (warn above, reject above), in the row's normalized unit.
@@ -115,6 +116,7 @@ def qc_records(rows: list[dict], compounds, provenance: list[dict] | None = None
         name = row.get("Sample Name") or "*"
         stype = row.get("Sample Type") or ""
         unit = (row.get("Units") or "").strip()
+        unit = "ng/g" if unit.startswith("ng/g") else unit   # 'ng/g dw' / 'ng/g ww' checked as solids
         tokens = {t.lower() for t in re.split(r"[\s_\-./]+", str(name)) if t}
         if tokens & _SUMMARY or str(name).strip().lower() in {"min", "max", "sum", "total"}:
             issues.append(_issue("error", name, f"QC_SUMMARY: '{name}' looks like a summary row, not a sample"))
@@ -186,7 +188,7 @@ def qc_records(rows: list[dict], compounds, provenance: list[dict] | None = None
     from .normalize import norm_unit
     for p in provenance or []:
         src = str(p.get("Source") or "")
-        if p.get("Grounded") == "not_found":
+        if p.get("Grounded") == "not_found":   # noqa: protocol section 10 spot check, automated
             issues.append(_issue(
                 "error", p.get("Sample Name"),
                 f"QC_UNGROUNDED: {p.get('Compound')}={p.get('Raw value')} does not occur in the paper text"))

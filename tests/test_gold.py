@@ -29,6 +29,8 @@ pytestmark = pytest.mark.skipif(not (DATA / "Global PFAS Database.xlsx").exists(
 
 
 def _replay(paper: str, extraction: Path, tmp: Path, mutate=None) -> dict:
+    if not extraction.exists():   # saved API runs are not in the repo; they exist only where they were made
+        pytest.skip(f"saved extraction not on disk: {extraction.name}")
     cache, out = tmp / "cache", tmp / "out"
     cache.mkdir(parents=True, exist_ok=True)
     ext = json.loads(extraction.read_text(encoding="utf-8"))

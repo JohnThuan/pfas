@@ -8,3 +8,12 @@ fetched*/
 __pycache__/
 .pytest_cache/
 *.pyc
+
+# scraper outputs (lab data, never on GitHub)
+
+output*/
+
+extractions*/
+
+pipeline/
+

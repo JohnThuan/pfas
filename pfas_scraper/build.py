@@ -28,7 +28,7 @@ from .audit import _read_csv, audit_output
 from .qc import qc_records
 from .schema import LabSchema
 
-_CENS = re.compile(r"^\s*(<|≤)\s*([\d.]+)")
+_CENS = re.compile(r"^\s*(<|≤|>|≥)\s*([\d.]+)")
 
 
 def _f(v):
@@ -108,12 +108,13 @@ def build(out_dirs: list[Path], schema: LabSchema, dest: Path, statuses=("READY"
                     if p.get("Grounded") == "not_found":
                         continue
                     val = p.get("Value")
-                    num, cens, limit = _f(val), False, None
+                    num, cens, limit, ctype = _f(val), False, None, ""
                     m = _CENS.match(str(val))
-                    if m:
+                    if m:   # "<x" below a limit (left), ">x" above the calibration range (right)
                         cens, limit, num = True, _f(m.group(2)), None
+                        ctype = "right" if m.group(1) in (">", "≥") else "left"
                     elif num is None:
-                        cens = True
+                        cens, ctype = True, "left"   # ND with no limit printed
                     long_rows.append({
                         "doi": doi, "article": r.get("Article (Author et al YYYY)"), "country": ov.get("Country", ""),
                         "sample_name": name, "sample_type": r.get("Sample Type"),
@@ -121,6 +122,7 @@ def build(out_dirs: list[Path], schema: LabSchema, dest: Path, statuses=("READY"
                         "sampling_year": r.get("Sampling Year"), "sampling_month": r.get("Sampling Month"),
                         "sample_date": r.get("Sample Date (MM/DD/YYY)"), "analysis_method": r.get("Analysis Method"),
                         "compound": p.get("Compound"), "value": num, "censored": cens, "censor_limit": limit,
+                        "censor_type": ctype,
                         "value_text": val, "unit": r.get("Units"), "source": p.get("Source"),
                         "grounded": p.get("Grounded") or "", "paper_status": a["status"], "qc_warnings": warn,
                     })
@@ -129,7 +131,7 @@ def build(out_dirs: list[Path], schema: LabSchema, dest: Path, statuses=("READY"
     _write(dest / "GLOBAL_PFAS_wide.csv", wide, wide_cols)
     long_cols = ["doi", "article", "country", "sample_name", "sample_type", "latitude", "longitude",
                  "sampling_year", "sampling_month", "sample_date", "analysis_method", "compound", "value",
-                 "censored", "censor_limit", "value_text", "unit", "source", "grounded", "paper_status", "qc_warnings"]
+                 "censored", "censor_limit", "censor_type", "value_text", "unit", "source", "grounded", "paper_status", "qc_warnings"]
     _write(dest / "GLOBAL_PFAS_long.csv", long_rows, long_cols)
     _write(dest / "excluded_rows.csv", excluded, ["paper", "sample", "reason"])
 

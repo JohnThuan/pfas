@@ -1,0 +1,67 @@
+# Accuracy benchmark on the most recent extractions that are in the model (Drive: Global PFAS / Data + Data Sources).
+# Paths are relative to data_src/Data + Data Sources (the downloaded Drive folder).
+# gold: the Google Sheet as Drive downloads it (.xlsx, same name)
+# main/si: the paper and its supplement; fill in from:  find "data_src/Data + Data Sources" -iname "*<author>*"
+# Papers whose main file is not found are skipped with a message, so you can fill these in one at a time.
+#   python -m pfas_scraper run   papers_gold_recent.yaml --out output_gold_recent --cache extractions_gold_recent
+#   python -m pfas_scraper score papers_gold_recent.yaml --out output_gold_recent
+root: "data_src/Data + Data Sources"
+database: "Global PFAS Database.xlsx"
+
+papers:
+  - id: Sims_et_al_2025
+    article: Sims_et_al_2025
+    doi: 10.1007/s13762-024-06269-1
+    region: North America - USA (western states)
+    main: "North America/FILL_ME.pdf"
+    si: []
+    gold: "Sims_et_al_2025_ Western_United_States.xlsx"
+
+  - id: Joerss_et_al_2020
+    article: Joerss_et_al_2020
+    doi: 10.1016/j.envpol.2020.115567
+    region: Asia/Europe - China, Germany (fluorochemical plants)
+    main: "Asia/FILL_ME.pdf"
+    si: []
+    gold: "Joerss_2020_FFP_GermanyAndChina.xlsx"
+
+  - id: Liu_et_al_2025
+    article: Liu_et_al_2025
+    doi: FILL_ME
+    region: Asia - China (Xiaoqing River)
+    main: "Asia/FILL_ME.pdf"
+    si: []
+    gold: "Liu2025_Xiaoqing.xlsx"
+
+  - id: Wang_et_al_2015
+    article: Wang_et_al_2015
+    doi: 10.1007/s11356-015-4090-x
+    region: Asia - China (Daling River estuary)
+    main: "Asia/FILL_ME.pdf"
+    si: []
+    gold: "Wang2015_DalingEstuary.xlsx"
+
+  - id: Feng_et_al_2023
+    article: Feng_et_al_2023
+    doi: FILL_ME
+    region: Asia - China (fluorochemical plants)
+    main: "Asia/FILL_ME.pdf"
+    si: []
+    gold: "Feng2023_China_FFP.xlsx"
+
+  - id: Wang_et_al_2022
+    article: Wang_et_al_2022
+    doi: 10.3389/fenvs.2022.986719
+    region: Asia - China
+    main: "Asia/FILL_ME.pdf"
+    si: []
+    gold: "Wang2022_China.xlsx"
+
+  - id: Teymoorian_et_al_2025
+    article: Teymoorian_et_al_2025
+    doi: FILL_ME
+    region: North America - Canada (Montreal)
+    main: "North America/FILL_ME.pdf"
+    si: []
+    gold: "Teymoorian_2025_Montreal.xlsx"
+
