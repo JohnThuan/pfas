@@ -329,7 +329,7 @@ def cmd_doctor(args):
 
 
 def cmd_fetch(args):
-    from .fetch import Fetcher, load_todo, norm_doi, write_manifest
+    from .fetch import Fetcher, already_fetched, load_todo, norm_doi, write_manifest
     out = Path(args.out)
     f = Fetcher(out, delay=args.delay)
     items: list[dict] = []
@@ -343,12 +343,18 @@ def cmd_fetch(args):
     for it in items:
         if it["doi"].lower() not in seen:
             seen.add(it["doi"].lower()); uniq.append(it)
+    results = already_fetched(out)
+    have = {r.doi.lower() for r in results}
+    if have & seen:
+        print(f"{len(have & seen)} already fetched into {out}, skipping them")
+    uniq = [it for it in uniq if it["doi"].lower() not in have]
     items = uniq[: args.limit] if args.limit else uniq
+    if not items and have & seen:
+        return
     if not items:
         sys.exit("nothing to fetch: pass --doi, --todo or --search")
     if not f.email:
         print("note: PFAS_CONTACT_EMAIL not set, so Unpaywall is skipped and OpenAlex is slower", file=sys.stderr)
-    results = []
     for i, it in enumerate(items, 1):
         r = f.fetch(it)
         results.append(r)
@@ -360,6 +366,20 @@ def cmd_fetch(args):
         counts[r.status] = counts.get(r.status, 0) + 1
     print(f"\ndone: {counts}\nmanifest: {out / 'fetch_manifest.csv'}\n"
           f"next:     python -m pfas_scraper run {out / 'papers_auto.yaml'}")
+
+
+def cmd_attach(args):
+    """After saving files by hand into <fetched>/<paper_id>/, rebuild papers_auto.yaml and list what is still missing."""
+    from .fetch import attach
+    out = Path(args.folder)
+    changed, missing = attach(out)
+    _write_csv(out / "missing_files.csv", [
+        {"paper_id": r.paper_id, "link": f"https://doi.org/{r.doi}", "title": r.title,
+         "need": {"pdf_only": "SI", "si_only": "PDF"}.get(r.status, "PDF + SI"), "save_in": str(out / r.paper_id)}
+        for r in missing], ["paper_id", "need", "link", "save_in", "title"])
+    if changed:
+        print(f"updated: {', '.join(changed)}\n(delete their .json in the extractions folder if they were extracted before)")
+    print(f"{len(missing)} paper(s) still missing files -> {out / 'missing_files.csv'}")
 
 
 def cmd_discover(args):
@@ -503,6 +523,8 @@ def main(argv=None):
     bs.set_defaults(fn=cmd_batch_submit)
     bc = sub.add_parser("batch-collect", help="save finished batch results into the cache folder")
     bc.add_argument("--cache", default="extractions"); bc.set_defaults(fn=cmd_batch_collect)
+    at = sub.add_parser("attach", help="pick up PDFs/SI saved by hand into <fetched>/<paper_id>/ and list what is missing")
+    at.add_argument("folder", nargs="?", default="fetched"); at.set_defaults(fn=cmd_attach)
     r = sub.add_parser("run"); r.add_argument("config")
     r.add_argument("--backend", default="anthropic", choices=["anthropic", "cache"])
     r.add_argument("--model"); r.add_argument("--paper")

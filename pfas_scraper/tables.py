@@ -25,7 +25,7 @@ from .schema import isomer_total_name
 
 _UNIT_IN_HEADER = re.compile(r"^(?P<name>.*?)\s*[\(\[](?P<unit>[^\)\]]*/[^\)\]]*)[\)\]]\s*$")
 _SUM_HEADER = re.compile(r"^\s*(Σ|∑|sum\b|total\b)", re.I)
-_CENSORED = re.compile(r"^(nd|n\.d\.?|bdl|not detected|<.*)$", re.I)
+_CENSORED = re.compile(r"^(nd|nf|n\.\s?d\.?|n\.?q\.?|b\.?d\.?l?|bql|not detected|<.*)$", re.I)
 _NUMERIC = re.compile(r"^-?\d+(?:[.,]\d+)?(?:[eE]-?\d+)?$")
 _SUMMARY_ROW = re.compile(r"^(min(imum)?|max(imum)?|mean|average|avg|median|geomean|sum|total|std|s\.?d\.?|stdev|"
                           r"n|count|range|df|p\d{2})\s*[:.]?\s*$|^(%|detection|frequency|percentile|geometric mean)",

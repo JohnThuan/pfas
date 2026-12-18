@@ -31,6 +31,14 @@ ND_WORDS = re.compile(r"\b(ND|n\.d\.|<LOD|<LOQ|<MQL|<MDL|BDL)\b")
 SHEET_BUDGET_CHARS = 400_000
 
 
+# SI tables about the instrument, not the samples: full of compound names and numbers, no field data
+_LAB_TABLE = re.compile(r"^\s*Table\s*S?\s?\d+[^\n]*\b(acquisition|MRM|transition|mobile phase|gradient|calibration|recover(?:y|ies)|"
+                        r"instrument(?:al)? param\w*|nomenclature|standards?|internal|matrix effect|physico\w*|"
+                        r"physical and chemical|partition coefficients?)\b", re.I | re.M)
+_DATA_TABLE = re.compile(r"^\s*Table\s*S?\s?\d+[^\n]*\b(concentrations?|sites?|locations?|coordinates|sampling|samples?|"
+                         r"levels|detection limits?|LODs?|MDLs?|LOQs?|MLOQ)\b", re.I | re.M)
+
+
 @dataclass
 class TriageResult:
     keep: list[Chunk]
@@ -47,6 +55,8 @@ def _score(chunk: Chunk, compound_re: re.Pattern) -> dict:
     n_nd = len(ND_WORDS.findall(t))
     density = n_num / max(len(t), 1) * 1000
     score = n_comp * 2 + n_coord * 3 + n_site * 4 + n_nd + density
+    if _LAB_TABLE.search(t) and not _DATA_TABLE.search(t):
+        score *= 0.1
     is_ref = bool(re.search(r"^\s*(References|Bibliography)\s*$", t, re.M)) and n_coord < 3
     return dict(tag=chunk.tag, chars=len(t), compounds=n_comp, coords=n_coord,
                 site_words=n_site, nd=n_nd, density=round(density, 1),
@@ -92,6 +102,10 @@ def triage(paper: Paper, schema: LabSchema, budget_chars: int = 120_000,
     log = [s for _, s in scored]
 
     flags = []
+    lost = [c for c, s in scored if s["decision"].startswith("drop: over") and _DATA_TABLE.search(c.text)]
+    if lost:
+        flags.append("DATA_NOT_SENT: too long for one call: " + "; ".join(
+            f"{c.tag} ({' '.join(_DATA_TABLE.search(c.text).group(0).split())[:60]})" for c in lost[:8]))
     if not paper.si:
         si_mentions = sum(len(re.findall(r"supplementary|supporting information|\bTable S\d", c.text, re.I))
                           for c in paper.chunks)

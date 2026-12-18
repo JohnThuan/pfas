@@ -29,7 +29,7 @@ import zipfile
 from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 import requests
 
@@ -54,7 +54,7 @@ def norm_doi(raw: str) -> str | None:
     s = re.sub(r"^(https?://)?(dx\.)?doi\.org/", "", s, flags=re.I)
     s = re.sub(r"^doi:\s*", "", s, flags=re.I)
     m = re.search(r"10\.\d{4,9}/\S+", s)
-    return m.group(0).rstrip(".,;") if m else None
+    return re.split(r"[?#]", m.group(0))[0].rstrip(".,;") if m else None
 
 
 def paper_id(first_author: str | None, year: int | None, doi: str) -> str:
@@ -73,6 +73,11 @@ def load_todo(xlsx: Path, regions: list[str] | None = None, skip_completed: bool
     col = {h: i for i, h in enumerate(hdr)}
     want = [r.lower() for r in regions] if regions else None
     out, seen = [], set()
+    if skip_completed and "Data overview" in wb.sheetnames:   # already in the lab's database
+        over = list(wb["Data overview"].iter_rows(values_only=True))
+        if over and "DOI" in over[0]:
+            c = over[0].index("DOI")
+            seen = {d.lower() for d in (norm_doi(r[c]) for r in over[1:]) if d}
     for r in rows[hi + 1:]:
         if not r:
             continue
@@ -142,6 +147,13 @@ def find_links(page_html: str, base_url: str) -> dict:
             pdf.append(url)
     dedup = lambda xs: list(dict.fromkeys(xs))
     return {"pdf": dedup(pdf), "si": dedup(si), "data_repos": dedup(repo)}
+
+
+def from_other_paper(url: str, doi: str) -> bool:
+    """SI links in the reference list belong to the cited papers; their data must not end up under this DOI."""
+    u = unquote(unquote(url)).lower()
+    return "scholar.google" in u or "scholar_lookup" in u or (
+        re.search(r"10\.\d{4,9}/", u) is not None and doi.lower() not in u)
 
 
 # ---------------------------------------------------------------- record
@@ -321,11 +333,29 @@ class Fetcher:
         num = re.sub(r"(?i)^pmc", "", str(raw).rstrip("/").split("/")[-1])
         return f"PMC{num}" if num.isdigit() else None
 
+    def find_pmcid(self, doi: str) -> str | None:
+        """OpenAlex often has no PMCID for papers that are in PMC; Europe PMC finds them by DOI."""
+        try:
+            r = self._get(f"{EUROPEPMC}/search", params={"query": f'DOI:"{doi}"', "format": "json"})
+            hits = r.json()["resultList"]["result"] if r.status_code == 200 else []
+        except (requests.RequestException, ValueError, KeyError):
+            return None
+        return next((h["pmcid"] for h in hits if h.get("pmcid") and h.get("doi", "").lower() == doi.lower()), None)
+
+    def _get_retry(self, url: str, **kw) -> requests.Response:
+        """Europe PMC answers 500 now and then."""
+        for i in range(3):
+            r = self._get(url, **kw)
+            if r.status_code < 500:
+                break
+            time.sleep(self.delay * 2 ** (i + 1))
+        return r
+
     def europepmc(self, pmcid: str, folder: Path, res: FetchResult, need_text: bool, need_si: bool):
         if need_si:
             dest = folder / "si" / "europepmc_supp.zip"
             try:
-                r = self._get(f"{EUROPEPMC}/{pmcid}/supplementaryFiles", timeout=180)
+                r = self._get_retry(f"{EUROPEPMC}/{pmcid}/supplementaryFiles", timeout=180)
             except requests.RequestException as e:
                 r = None
                 res.notes.append(f"Europe PMC SI: {type(e).__name__}")
@@ -342,7 +372,7 @@ class Fetcher:
                 res.notes.append(f"Europe PMC SI: none (HTTP {r.status_code})")
         if need_text:
             try:
-                r = self._get(f"{EUROPEPMC}/{pmcid}/fullTextXML", timeout=120)
+                r = self._get_retry(f"{EUROPEPMC}/{pmcid}/fullTextXML", timeout=120)
             except requests.RequestException as e:
                 res.notes.append(f"Europe PMC full text: {type(e).__name__}")
                 return
@@ -460,7 +490,7 @@ class Fetcher:
                 res.pdf_path = str(p); break
             res.notes.append(f"pdf {urlparse(url).netloc}: {err}")
 
-        for i, url in enumerate(links["si"][:15]):
+        for i, url in enumerate([u for u in links["si"] if not from_other_paper(u, doi)][:15]):
             p, err = self._download(url, folder / "si" / self._name_from(url, i))
             if p:
                 res.si_paths += [str(x) for x in self._unzip(p)]
@@ -468,8 +498,10 @@ class Fetcher:
                 res.notes.append(f"SI {Path(urlparse(url).path).name or url}: {err}")
 
         # 4) Europe PMC: same open-access files, served without the publisher's bot wall
-        pmc = self.pmcid(w)
-        if pmc and (not res.pdf_path or not res.si_paths):
+        pmc = None
+        if not res.pdf_path or not res.si_paths:
+            pmc = self.pmcid(w) or self.find_pmcid(doi)
+        if pmc:
             self.europepmc(pmc, folder, res, need_text=not res.pdf_path, need_si=not res.si_paths)
 
         # 5) Elsevier API for ScienceDirect papers we couldn't get openly
@@ -486,6 +518,62 @@ class Fetcher:
 
 
 # ---------------------------------------------------------------- outputs
+def read_manifest(out_dir: Path) -> list[FetchResult]:
+    with (out_dir / "fetch_manifest.csv").open(encoding="utf-8", newline="") as f:
+        return [FetchResult(doi=r["doi"], paper_id=r["paper_id"], title=r["title"], year=r["year"],
+                            continent=r["continent"], country=r["country"], oa_status=r["oa_status"], status=r["status"],
+                            data_repo_links=r["data_repos"].split(), notes=r["notes"].split(" | ") if r["notes"] else [])
+                for r in csv.DictReader(f)]
+
+
+def _refresh(r: FetchResult, out_dir: Path):
+    """Set paths and status from the files on disk."""
+    folder = out_dir / r.paper_id
+    pdfs = sorted(folder.glob("*.pdf"), key=lambda p: p.name != "main.pdf")
+    r.pdf_path = str(pdfs[0]) if pdfs else ""
+    si = folder / "si"
+    r.si_paths = [str(p) for p in sorted(si.iterdir()) if p.suffix.lower() in FILE_EXT
+                  and p.suffix.lower() != ".zip"] if si.exists() else []
+    has_text = bool(pdfs) or any((folder / n).exists() for n in FULLTEXT_XML)
+    r.status = ("ready" if has_text and r.si_paths else "pdf_only" if has_text
+                else "si_only" if r.si_paths else "blocked")
+
+
+def already_fetched(out_dir: Path) -> list[FetchResult]:
+    """Papers an earlier run into this folder got; blocked ones are left out so they are tried again."""
+    if not (Path(out_dir) / "fetch_manifest.csv").exists():
+        return []
+    old = [r for r in read_manifest(Path(out_dir)) if r.paper_id]
+    for r in old:
+        _refresh(r, Path(out_dir))
+    return [r for r in old if r.status in ("ready", "pdf_only")]
+
+
+def attach(out_dir: Path) -> tuple[list[str], list[FetchResult]]:
+    """Pick up files added by hand: <paper_id>/main.pdf and <paper_id>/si/*.
+    Returns (papers whose status changed, papers still missing something) and rewrites the manifest and papers_auto.yaml."""
+    out_dir, unzipper = Path(out_dir), Fetcher(out_dir)
+    results, changed = read_manifest(out_dir), []
+    owner: dict[str, FetchResult] = {}   # two blocked papers can share an id; whoever has the files keeps it
+    for r in sorted(results, key=lambda r: r.status == "blocked"):
+        if owner.setdefault(r.paper_id, r) is not r and r.paper_id:
+            r.paper_id += "_" + re.sub(r"\W", "", r.doi.split("/")[-1])[-6:]
+    for r in results:
+        if not r.paper_id:
+            continue
+        folder = out_dir / r.paper_id
+        (folder / "si").mkdir(parents=True, exist_ok=True)
+        for z in (folder / "si").glob("*.zip"):
+            if not any((folder / "si").glob(f"{z.stem}__*")):
+                unzipper._unzip(z)
+        before = r.status
+        _refresh(r, out_dir)
+        if r.status != before:
+            changed.append(r.paper_id)
+    write_manifest(results, out_dir)
+    return changed, [r for r in results if r.status != "ready"]
+
+
 def write_manifest(results: list[FetchResult], out_dir: Path):
     out_dir.mkdir(parents=True, exist_ok=True)
     with (out_dir / "fetch_manifest.csv").open("w", newline="", encoding="utf-8") as f:
