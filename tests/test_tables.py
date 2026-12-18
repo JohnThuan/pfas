@@ -102,3 +102,28 @@ def test_value_tables_expand_to_measurements():
     got = {(m["sample_name"], m["compound"]): m["value"] for m in out["measurements"]}
     assert got == {("S1", "PFOA"): "0.380", ("S1", "PFOS"): "ND"}          # "-" = not analysed
     assert any("VALUE_TABLE_ROW" in i["issue"] and i["sample"] == "S2" for i in issues)
+
+
+def test_elsevier_table_rows_and_blank_cells_survive():
+    xml = ("<full><xocs:meta>junk 9.99</xocs:meta><ce:abstract><ce:para>abs</ce:para></ce:abstract><ce:floats><ce:table><ce:label>Table 1</ce:label>"
+           "<tgroup><row><entry>Site</entry><entry>PFOA</entry><entry>PFOS</entry></row>"
+           "<row><entry><ce:para>R1</ce:para></entry><entry/><entry>&lt;0.05</entry></row></tgroup></ce:table></ce:floats></full>")
+    parts = _xml_text(xml)
+    assert "junk" not in "".join(parts)
+    assert "Site\tPFOA\tPFOS\nR1\t\t<0.05" in parts[-1]
+
+
+def test_docx_tables_keep_caption_blank_cells_and_split_without_a_period(tmp_path):
+    import docx
+    from pfas_scraper.ingest import _docx_sections
+    d = docx.Document()
+    for cap in ("Table S1 Concentrations in water", "Table S2 Concentrations in sediment"):   # no "." after the number
+        d.add_paragraph(cap)
+        t = d.add_table(rows=200, cols=3)
+        for r in t.rows:
+            for c, v in zip(r.cells, ("Site 1", "", "0.380 ng/L PFOA")):
+                c.text = v
+    d.save(tmp_path / "si.docx")
+    parts = [p for p in _docx_sections(tmp_path / "si.docx", max_chars=4000) if p.strip()]
+    assert [p.split("\n")[0] for p in parts] == ["Table S1 Concentrations in water", "Table S2 Concentrations in sediment"]
+    assert "Site 1\t\t0.380 ng/L PFOA" in parts[1]

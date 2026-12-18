@@ -224,3 +224,9 @@ def test_water_quality_kept_with_pfas_row():
     out = to_rows(ext, s, "T 2022")
     r = out["rows"][0]
     assert (r["PFOA"], r["pH"], r["TOC (mg/L)"], r["Temperature (°C)"], r["Units"]) == ("2.81", "7.6", "3.2", "18.5", "ng/L")
+
+
+def test_other_ways_papers_print_values():
+    for raw, want in {"NF": "ND", "n.f.": "ND", "b.d.": "ND", "<MLOD": "<MLOD", "n.q.": "<LOQ", "BQL": "<LOQ", "1.20 ± 0.3": "1.20",
+                      "0.38*": "0.38", "ND*": "ND"}.items():
+        assert norm_value(raw, 1.0) == (want, None), raw

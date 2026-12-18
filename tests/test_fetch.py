@@ -180,3 +180,56 @@ def test_html_instead_of_pdf_is_rejected(tmp_path):
                 delay=0)
     p, err = f._download("https://x.org/a.pdf", tmp_path / "a.pdf", expect_pdf=True)
     assert p is None and "HTML page" in err
+
+
+def test_si_found_by_doi_when_openalex_has_no_pmcid_and_server_hiccups(tmp_path):
+    doi, epmc = "10.3390/w1", "https://www.ebi.ac.uk/europepmc/webservices/rest/"
+    work = {"title": "t", "publication_year": 2022, "authorships": [{"author": {"display_name": "Wei Liu"}}],
+            "primary_location": {"landing_page_url": "https://www.mdpi.com/1"}}
+    landing = '<a href="https://pubs.acs.org/doi/suppl/10.1021/other/suppl_file/si_001.pdf">SI of a cited paper</a>'
+    answers = iter([_resp("", 500, "text/plain"), _resp("", 200, "application/zip", _zip({"si.xlsx": b"x"}))])
+    hits = {"resultList": {"result": [{"doi": "10.3390/other", "pmcid": "PMC9"}, {"doi": doi, "pmcid": "PMC1"}]}}
+    s = FakeSession({"https://api.openalex.org/works/": _resp("", 200, "application/json", json.dumps(work)),
+                     "https://www.mdpi.com/": lambda u: _resp(u, 200, "text/html", landing),
+                     "https://pubs.acs.org/": _resp("", 200, "application/pdf", PDF),
+                     epmc + "search": _resp("", 200, "application/json", json.dumps(hits)),
+                     epmc + "PMC1/supplementaryFiles": lambda u: next(answers),
+                     epmc + "PMC1/fullTextXML": _resp("", 200, "application/xml", b"<article><body>x</body></article>")})
+    r = Fetcher(tmp_path, session=s, delay=0).fetch({"doi": doi})
+    assert r.status == "ready" and [Path(p).name for p in r.si_paths] == ["europepmc_supp__si.xlsx"]
+
+
+def test_attach_picks_up_files_saved_by_hand(tmp_path):
+    import yaml
+    from pfas_scraper.fetch import FetchResult, attach
+    rs = [FetchResult(doi=f"10.1/{i}", paper_id=i, status="blocked") for i in ("A", "B")]
+    (tmp_path / "A" / "si").mkdir(parents=True)
+    write_manifest(rs, tmp_path)
+    (tmp_path / "A" / "1-s2.0-main.pdf").write_bytes(PDF)
+    (tmp_path / "A" / "si" / "mmc1.zip").write_bytes(_zip({"S2.xlsx": b"x"}))
+    changed, missing = attach(tmp_path)
+    assert changed == ["A"] and [r.paper_id for r in missing] == ["B"]
+    p = yaml.safe_load((tmp_path / "papers_auto.yaml").read_text())["papers"]
+    assert [(x["id"], len(x["si"])) for x in p] == [("A", 1)]
+    assert attach(tmp_path)[0] == []   # safe to repeat
+    write_manifest([FetchResult(doi="10.1/x1", paper_id="W", status="blocked"),
+                    FetchResult(doi="10.1/x2", paper_id="W", status="pdf_only")], tmp_path)
+    assert {r.doi: r.paper_id for r in attach(tmp_path)[1]} == {"10.1/x1": "W_x1", "10.1/x2": "W"}
+
+
+def test_unreadable_si_does_not_lose_the_paper(tmp_path):
+    from pfas_scraper.ingest import load_paper
+    (tmp_path / "m.csv").write_text("PFOA 1.2"); (tmp_path / "s.bin").write_bytes(b"?")
+    p = load_paper("P", tmp_path / "m.csv", [tmp_path / "s.bin"])
+    assert len(p.chunks) == 1 and p.skipped == ["s.bin (ValueError)"]
+
+
+def test_rerun_skips_what_is_on_disk_and_retries_blocked(tmp_path):
+    from pfas_scraper.fetch import FetchResult, already_fetched
+    write_manifest([FetchResult(doi="10.1/a", paper_id="A", status="pdf_only"),
+                    FetchResult(doi="10.1/b", paper_id="B", status="blocked")], tmp_path)
+    (tmp_path / "A").mkdir()
+    (tmp_path / "A" / "main.pdf").write_bytes(PDF)
+    r, = already_fetched(tmp_path)
+    assert r.doi == "10.1/a" and r.pdf_path.endswith("main.pdf")
+    assert norm_doi("https://doi.org/10.1021/acs.est.3c10098?urlappend=%3Fref") == "10.1021/acs.est.3c10098"

@@ -14,7 +14,10 @@ from .schema import METHOD_UNKNOWN, METHOD_UNNAMED, SAMPLE_TYPES, LabSchema
 # ---------- values ----------
 # Lab convention (from the hand-extracted sheets): keep censored values as
 # text ("ND", "<LOQ", "<0.05"); numbers as numbers.
-_ND = re.compile(r"^(nd|n\.d\.?|not detected|bdl|<\s*(lod|loq|mdl|mql|mrl|dl|ql))$", re.I)
+_ND = re.compile(r"^(nd|n\.\s?d\.?|nf|n\.f\.|not (?:detected|found)|b\.?d\.?l?\.?|below (?:the )?detection(?: limit)?|"
+                 r"<\s*(m?lod|m?loq|mdl|mql|mrl|rl|dl|ql|ld|lq))$", re.I)
+_NQ = re.compile(r"^(nq|n\.q\.?|bql|blq|bloq|not quantified|below (?:the )?quantification(?: limit)?)$", re.I)   # seen, below the LOQ
+_MEAN_SD = re.compile(r"^([<>]?\s*\d+(?:[.,]\d+)?)\s*(?:±|\+/-|\+-)\s*\d+(?:[.,]\d+)?$")
 _LT = re.compile(r"^[<≤]\s*(\d+(?:\.\d+)?)$")
 _GT = re.compile(r"^[>≥]\s*(\d+(?:\.\d+)?)$")
 _NUM = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE]-?\d+)?$")
@@ -79,7 +82,12 @@ def _decimal_comma(v: str) -> tuple[str, str | None]:
 
 def norm_value(raw: str, factor: float) -> tuple[object, str | None]:
     """Return (value for the CSV, problem or None)."""
-    v = str(raw).strip().replace("−", "-")
+    v = str(raw).strip().replace("−", "-").rstrip("*†‡§ ")   # footnote marks
+    m = _MEAN_SD.match(v)
+    if m:   # "1.2 ± 0.3": the value printed for that sample, flagged in to_rows
+        v = m.group(1)
+    if _NQ.match(v):
+        return "<LOQ", None
     v, comma_err = _decimal_comma(v)
     if comma_err:
         return None, comma_err
@@ -89,7 +97,7 @@ def norm_value(raw: str, factor: float) -> tuple[object, str | None]:
     if m:   # "(0.017)": papers use brackets for values between LOD and LOQ; a detected number, flagged in to_rows
         v = m.group(1)
     if _ND.match(v):
-        return ("ND" if v.lower().startswith(("nd", "n.d", "not", "bdl")) else v.replace(" ", "")), None
+        return ("ND" if v.lower().startswith(("n", "b")) else v.replace(" ", "")), None
     m = _LT.match(v)
     if m:
         return f"<{m.group(1) if factor == 1 else _fmt(float(m.group(1)) * factor)}", None
@@ -423,6 +431,7 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
     prov: list[dict] = []
     unknown_compounds: set[str] = set()
     bracketed: dict[str, int] = defaultdict(int)
+    mean_sd: dict[str, int] = defaultdict(int)
     extra_cols: list[str] = []   # protocol section 2: compounds not in the template, after Suspended Sediment
     wq_values: list[tuple[dict, str]] = []
     for m in extraction.get("measurements", []):
@@ -446,6 +455,8 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
         val, err = norm_value(m["value"], factor)
         if not err and re.fullmatch(r"\(\s*[\d.]+\s*\)", str(m["value"]).strip()):
             bracketed[comp] += 1
+        if not err and _MEAN_SD.match(str(m["value"]).strip()):
+            mean_sd[comp] += 1
         if err:
             issues.append({"level": "error", "sample": m["sample_name"], "issue": err, "source": m.get("source")})
             continue
@@ -554,6 +565,10 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
                                     f"detected isomer only (other below its limit) in {one_censored[total]}, "
                                     f"both censored in {both_censored[total]}, left blank in {blank[total]} "
                                     "(an isomer not reported)"})
+    if mean_sd:
+        issues.append({"level": "review", "sample": "*", "source": None,
+                       "issue": f"MEAN_SD: {sum(mean_sd.values())} value(s) printed as mean ± sd; the mean was entered, "
+                                "check that it is replicates of one sample and not an average over sites"})
     for comp, n in sorted(bracketed.items()):
         issues.append({"level": "review", "sample": "*", "source": None,
                        "issue": f"BRACKETED: {n} {comp} value(s) printed in brackets (usually between LOD and LOQ); "
