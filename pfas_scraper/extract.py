@@ -224,7 +224,7 @@ class AnthropicBackend:
 
     def __init__(self, model: str | None = None, max_tokens: int | None = None):
         import anthropic
-        self.client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY
+        self.client = anthropic.Anthropic(max_retries=8)  # waits out rate limits (429) when papers run in parallel; reads ANTHROPIC_API_KEY
         self.model = model or os.environ.get("PFAS_MODEL", "claude-sonnet-5-5")
         self.max_tokens = max_tokens or int(os.environ.get("PFAS_MAX_TOKENS", "32000"))
 

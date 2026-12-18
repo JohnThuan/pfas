@@ -17,6 +17,7 @@ import json
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import yaml
@@ -54,31 +55,53 @@ def _write_csv(path: Path, rows: list[dict], columns: list[str]):
 
 
 def cmd_run(args):
+    pool = ThreadPoolExecutor(max_workers=max(1, getattr(args, "workers", 1) or 1))
+    try:
+        _run(args, pool)
+    finally:   # on Ctrl-C, do not start (or pay for) the papers still waiting
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _run(args, pool):
     cfg = _load_cfg(Path(args.config))
     schema = load_schema(cfg["_root"] / cfg.get("database", "Global PFAS Database.xlsx"))
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     cache = Path(args.cache); cache.mkdir(parents=True, exist_ok=True)
     backend = get_backend(args.backend, cache, args.model)
     summary, overview, combined, needs_si = [], [], [], []
-    for p in cfg["papers"]:
-        if args.paper and p["id"] != args.paper:
-            continue
-        t0 = time.time()
+
+    def read_and_extract(p):
+        """The slow part (file conversion + API call). Runs in a worker thread and touches only this paper's files."""
+        t = time.time()
         cached = cache / f"{p['id']}.json"
+        paper = load_paper(p["id"], p["main"], p["si"])
+        tri = triage(paper, schema)
+        if (getattr(args, "skip_missing_si", False) and args.backend != "cache" and not cached.exists()
+                and any(f.startswith("NO_SI_PROVIDED") for f in tri.flags)):
+            return paper, tri, None, time.time() - t
+        if args.backend != "cache" and args.resume and cached.exists():
+            ext = json.loads(cached.read_text(encoding="utf-8"))   # already paid for: reuse
+        else:
+            ext = backend.extract(p["id"], tri.keep)
+            if args.backend != "cache":   # saved at once, so a crash later never loses a paid result
+                cached.write_text(json.dumps(ext, indent=1, ensure_ascii=False), encoding="utf-8")
+        return paper, tri, ext, time.time() - t
+
+    papers = [p for p in cfg["papers"] if not args.paper or p["id"] == args.paper]
+    jobs = [pool.submit(read_and_extract, p) for p in papers]
+    # results are handled in config order, so the output files do not depend on --workers
+    for i, p in enumerate(papers):
+        t0 = time.time()
         try:
-            paper = load_paper(p["id"], p["main"], p["si"])
-            tri = triage(paper, schema)
-            if (getattr(args, "skip_missing_si", False) and args.backend != "cache" and not cached.exists()
-                    and any(f.startswith("NO_SI_PROVIDED") for f in tri.flags)):
+            paper, tri, ext, waited = jobs[i].result()
+            jobs[i] = None   # let the paper's text go
+            t0 = time.time() - waited
+            if ext is None:
                 # per-site tables are almost always in the SI; extracting the main text alone
                 # costs a call and yields summary statistics we would refuse anyway
                 print(f"[needs SI] {p['id']}: skipped extraction, SI cited but not downloaded", file=sys.stderr)
                 needs_si.append({"paper": p["id"], "doi": p.get("doi", ""), "reason": tri.flags[0]})
                 continue
-            if args.backend != "cache" and args.resume and cached.exists():
-                ext = json.loads(cached.read_text(encoding="utf-8"))   # already paid for: reuse
-            else:
-                ext = backend.extract(p["id"], tri.keep)
         except FileNotFoundError as e:
             print(f"[skip] {p['id']}: {e}", file=sys.stderr)
             continue
@@ -88,8 +111,6 @@ def cmd_run(args):
                                 rows_with_coords=0, values=0, review_items=1, input_tokens=None,
                                 output_tokens=None, backend=f"FAILED: {type(e).__name__}", seconds=round(time.time() - t0, 1)))
             continue
-        if args.backend != "cache" and not (args.resume and cached.exists()):
-            cached.write_text(json.dumps(ext, indent=1, ensure_ascii=False), encoding="utf-8")
         ext, table_issues = expand(ext, paper.chunks, schema)
         res = to_rows(ext, schema, p.get("article", p["id"]))
         res["issues"] += table_issues
@@ -218,7 +239,8 @@ def cmd_batch_submit(args):
         return
     model = args.model or os.environ.get("PFAS_MODEL", "claude-sonnet-5-5")
     max_tokens = int(os.environ.get("PFAS_MAX_TOKENS", "32000"))
-    bid = submit(items, cache, model, max_tokens)
+    ceiling = int(os.environ.get("PFAS_MAX_TOKENS_CEILING", "64000"))
+    bid = submit(items, cache, model, max_tokens, ceiling=ceiling)
     print(f"submitted {len(items)} papers as batch {bid} (half price; results within 24 h, usually much sooner)\n"
           f"next: python -m pfas_scraper batch-collect --cache {cache}")
 
@@ -445,6 +467,7 @@ def cmd_pipeline(args):
                 continue
             print(f"\n== extracting {batch.name}")
             cmd_run(_ap.Namespace(config=str(cfg), backend=args.backend, model=args.model, paper=None, resume=True,
+                                  workers=int(os.environ.get("PFAS_WORKERS", "4")),
                                   out=str(batch / "output"), cache=str(batch / "extractions"),
                                   skip_missing_si=not args.extract_without_si))
         if not picked:
@@ -483,6 +506,8 @@ def main(argv=None):
     r = sub.add_parser("run"); r.add_argument("config")
     r.add_argument("--backend", default="anthropic", choices=["anthropic", "cache"])
     r.add_argument("--model"); r.add_argument("--paper")
+    r.add_argument("--workers", type=int, default=int(os.environ.get("PFAS_WORKERS", "4")),
+                   help="papers extracted at the same time (default 4); lower it if the API keeps answering 429")
     r.add_argument("--resume", action="store_true", help="reuse saved extractions instead of calling the API again")
     r.add_argument("--out", default="output"); r.add_argument("--cache", default="extractions")
     r.add_argument("--skip-missing-si", action="store_true",

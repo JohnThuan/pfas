@@ -21,6 +21,7 @@ import re
 
 from .ingest import Chunk
 from .normalize import _skey, norm_unit
+from .schema import isomer_total_name
 
 _UNIT_IN_HEADER = re.compile(r"^(?P<name>.*?)\s*[\(\[](?P<unit>[^\)\]]*/[^\)\]]*)[\)\]]\s*$")
 _SUM_HEADER = re.compile(r"^\s*(Σ|∑|sum\b|total\b)", re.I)
@@ -55,14 +56,22 @@ def _split_header(h: str) -> tuple[str, str | None]:
     return (m.group("name").strip(), m.group("unit").strip()) if m else (h.strip(), None)
 
 
+_PFAS_LIKE = re.compile(r"PF[A-Z]|FTS|FOSA|FOSE|HFPO|ADONA|PAP\b|F-?53B|PFESA|FTC?A\b")
 _NOT_CONC = re.compile(r"\b(load|flux|flow|discharge|ratio|percent|fraction|recovery)\b|%", re.I)
+
+
+def _looks_like_compound(h: str) -> bool:
+    """A PFAS column the template does not know ('HFPO-TA (ng/L)'); not class sums ('PFCA', 'SumPFSA') or notes."""
+    name, unit = _split_header(h)
+    return bool(_PFAS_LIKE.search(name)) and len(name) <= 40 and not _NOT_CONC.search(h) and not re.match(
+        r"\s*(Σ|∑|sum|total)|(PFAS|PFCA|PFSA|PFEA|PFECA|PFESA|FTS|FTCA|FASA|PAP)s?\s*$|.*\b(type|propor|concentration)", name, re.I)
 
 
 def _header_compound(h: str, schema) -> tuple[str, str | None, str] | None:
     """'PFMOPrA or PMPA (ng/L)' / 'PFODA - added 12-16-19* (ng/L)' -> (printed name, unit, canonical).
     Loads, fluxes, percentages and sums are not concentrations and return None."""
     name, unit = _split_header(h)
-    if not name or _SUM_HEADER.match(name) or _NOT_CONC.search(h):
+    if not name or _NOT_CONC.search(h) or (_SUM_HEADER.match(name) and not isomer_total_name(name)):
         return None
     if unit and norm_unit(unit)[0] is None:
         return None
@@ -71,6 +80,8 @@ def _header_compound(h: str, schema) -> tuple[str, str | None, str] | None:
         canon = schema.canonical_compound(alt.strip())
         if canon is not None:
             return alt.strip(), unit, canon
+    if schema.is_isomer(base):   # "L-PFOS": kept under its own name, to_rows() adds the isomers up
+        return base, unit, base.casefold()
     return None
 
 
@@ -137,6 +148,7 @@ def _expand_map(tm: dict, chunks: list[Chunk], schema, template_sites: dict) -> 
         names = tm.get("compound_columns") or []
         cols = [j for j in (col(n) for n in names) if j is not None] if names else range(len(header))
         seen_canon: set[str] = set()
+        skipped_cols: list[str] = []
         for j in cols:
             if j in meta_cols:
                 continue
@@ -144,6 +156,8 @@ def _expand_map(tm: dict, chunks: list[Chunk], schema, template_sites: dict) -> 
             if hc is None:
                 if names:   # the model named it, so keep it and let normalization report it
                     comp_cols.append((j, *_split_header(header[j])))
+                elif _looks_like_compound(header[j]):
+                    skipped_cols.append(header[j])
                 continue
             printed, unit, canon = hc
             if canon in seen_canon:   # same compound under a second name: keep the first column
@@ -201,6 +215,9 @@ def _expand_map(tm: dict, chunks: list[Chunk], schema, template_sites: dict) -> 
         s["uid"] = uid
 
     sites, meas, notes = {}, [], []
+    if layout != "long" and skipped_cols:
+        notes.append(f"COLUMNS_SKIPPED: {', '.join(skipped_cols)} in {chunk.tag} look like PFAS but are not in the "
+                     "template; values NOT extracted")
     for s in samples:
         r = s["row_cells"]
         tpl = template_sites.get(_skey(s["name"]), {})
@@ -275,7 +292,7 @@ def expand(extraction: dict, chunks: list[Chunk], schema) -> tuple[dict, list[di
             s.pop("_base", None)
         sites.extend(new_sites)
         meas.extend(new_meas)
-        issues += [{"level": "info", "sample": "*", "source": tm.get("source"), "issue": n} for n in notes]
+        issues += [{"level": "review" if n.startswith("COLUMNS_SKIPPED") else "info", "sample": "*", "source": tm.get("source"), "issue": n} for n in notes]
     if expanded_bases:   # the per-site template was split into one site per sampling date
         ext["sites"] = [s for s in sites if _skey(s.get("sample_name")) not in expanded_bases]
     return ext, issues
