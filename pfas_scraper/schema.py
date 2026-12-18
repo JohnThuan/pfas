@@ -77,6 +77,18 @@ _EXTRA_ALIASES = {
 
 # "L-PFOS", "br-PFOA", "lin-PFHxS", "PFOS (linear)", "branched PFOS". N-MeFOSAA etc. are not isomers.
 _ISOMER = re.compile(r"^\s*(?:l|lin|br)[-_ ]|\b(?:linear|branched|isomers?)\b|\(\s*(?:l|br|lin)\s*\)", re.I)
+# ...but both forms together, or a sum of isomers, IS the total: "PFOS (linear + branched)", "total PFOS isomers"
+_LIN = re.compile(r"\blinear\b|\b(?:l|lin)\b", re.I)
+_BR = re.compile(r"\bbranched\b|\bbr\b", re.I)
+_SUM_OF_ISOMERS = re.compile(r"(?=.*(?:\b(?:sum|total)\b|[\u03a3\u2211]))(?=.*\bisomers?\b)", re.I)
+_ISOMER_WORDS = re.compile(r"\b(?:sum|total|of|linear|branched|and|isomers?|l|lin|br)\b[-_]?|[\u03a3\u2211()\[\]+&,/]", re.I)
+
+
+def isomer_total_name(raw: str) -> str | None:
+    """'PFOS (linear + branched)' -> 'PFOS'; None when the name is not a total of isomers."""
+    if not ((_LIN.search(raw) and _BR.search(raw)) or _SUM_OF_ISOMERS.search(raw)):
+        return None
+    return " ".join(dict.fromkeys(_ISOMER_WORDS.sub(" ", raw).split()))
 
 
 def _key(name: str) -> str:
@@ -97,6 +109,9 @@ class LabSchema:
     def canonical_compound(self, raw: str) -> str | None:
         if not raw:
             return None
+        total = isomer_total_name(raw)
+        if total:
+            return self.alias_index.get(_key(total))
         if _ISOMER.search(raw):   # protocol section 2: an isomer is never the total; kept as its own column
             return None
         k = _key(raw)
@@ -109,6 +124,12 @@ class LabSchema:
         # "ΣPFOS" = total of one compound's isomers (protocol section 2: the reported total)
         k3 = _key(re.sub(r"^\s*[\u03a3\u2211]\s*", "", re.sub(r"\(.*?\)", "", raw)))
         return self.alias_index.get(k3)
+
+    def is_isomer(self, raw: str) -> bool:
+        """One isomer form of a template compound: 'L-PFOS', 'PFOS (branched)'."""
+        if not raw or not _ISOMER.search(raw) or isomer_total_name(raw):
+            return False
+        return _key(" ".join(_ISOMER_WORDS.sub(" ", raw).split())) in self.alias_index
 
 
 DEFAULT_DB = Path(__file__).resolve().parent.parent / "data_src" / "Data + Data Sources" / "Global PFAS Database.xlsx"

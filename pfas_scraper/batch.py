@@ -43,7 +43,13 @@ def pending_paper_ids(cache: Path) -> set[str]:
     return {pid for b in _ledger(cache) if not b.get("collected") for pid in b["papers"].values()}
 
 
-def submit(items: list[tuple[str, list]], cache: Path, model: str, max_tokens: int, client=None) -> str | None:
+def truncated_paper_ids(cache: Path) -> set[str]:
+    """Papers whose last batch answer was cut off at the token cap; they are resent with the ceiling."""
+    return {pid for b in _ledger(cache) for pid in b.get("truncated", [])}
+
+
+def submit(items: list[tuple[str, list]], cache: Path, model: str, max_tokens: int, client=None,
+           ceiling: int = 64000) -> str | None:
     """items: (paper_id, triaged chunks). Returns the batch id (None if nothing to send)."""
     if not items:
         return None
@@ -51,18 +57,20 @@ def submit(items: list[tuple[str, list]], cache: Path, model: str, max_tokens: i
         import anthropic
         client = anthropic.Anthropic()
     used: set = set()
-    requests, ids = [], {}
+    requests, ids, caps = [], {}, {}
+    cut_off = truncated_paper_ids(cache)
     for paper_id, chunks in items:
         cid = _custom_id(paper_id, used)
         ids[cid] = paper_id
+        caps[paper_id] = max(max_tokens, ceiling) if paper_id in cut_off else max_tokens
         requests.append({"custom_id": cid, "params": {
-            "model": model, "max_tokens": max_tokens, "system": SYSTEM_PROMPT, "tools": [TOOL],
+            "model": model, "max_tokens": caps[paper_id], "system": SYSTEM_PROMPT, "tools": [TOOL],
             "tool_choice": {"type": "auto"},
             "messages": [{"role": "user", "content": build_user_message(paper_id, chunks)}]}})
     batch = client.messages.batches.create(requests=requests)
     rows = _ledger(cache)
     rows.append({"id": batch.id, "submitted": time.strftime("%Y-%m-%d %H:%M"), "model": model,
-                 "papers": ids, "collected": False})
+                 "papers": ids, "collected": False, "max_tokens": caps, "ceiling": ceiling})
     _save_ledger(cache, rows)
     return batch.id
 
@@ -85,13 +93,16 @@ def collect(cache: Path, client=None) -> list[str]:
             lines.append(f"{b['id']}: {info.processing_status} (done {c.succeeded + c.errored + c.canceled + c.expired}"
                          f" of {len(b['papers'])}); check again later")
             continue
-        saved, failed = 0, []
+        saved, failed, truncated = 0, [], []
         for res in client.messages.batches.results(b["id"]):
             paper_id = b["papers"].get(res.custom_id, res.custom_id)
             if res.result.type != "succeeded":
                 failed.append(f"{paper_id} ({res.result.type})")
                 continue
             msg = res.result.message
+            if msg.stop_reason == "max_tokens" and b.get("max_tokens", {}).get(paper_id, 0) < b.get("ceiling", 0):
+                truncated.append(paper_id)   # not cached, so the next batch-submit resends it with the ceiling
+                continue
             tool = next((blk for blk in msg.content if blk.type == "tool_use"), None)
             if tool is None:
                 failed.append(f"{paper_id} (no tool call, stop={msg.stop_reason})")
@@ -103,8 +114,10 @@ def collect(cache: Path, client=None) -> list[str]:
             (cache / f"{paper_id}.json").write_text(json.dumps(out, indent=1, ensure_ascii=False), encoding="utf-8")
             saved += 1
         b["collected"] = True
-        b["failed"] = failed
+        b["failed"], b["truncated"] = failed, truncated
         lines.append(f"{b['id']}: ended; saved {saved} extractions"
-                     + (f"; failed: {', '.join(failed)}" if failed else ""))
+                     + (f"; failed: {', '.join(failed)}" if failed else "")
+                     + (f"; cut off at the token cap: {', '.join(truncated)} (run batch-submit again to resend "
+                        "with a higher cap)" if truncated else ""))
     _save_ledger(cache, rows)
     return lines

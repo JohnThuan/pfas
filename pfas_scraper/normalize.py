@@ -111,23 +111,28 @@ def _fmt(x: float) -> str:
 _LOQ_MARK = re.compile(r"(loq|mql|mrl|ql|rl)$", re.I)
 
 
+_NO_UNIT = re.compile(r"^(?:[-–—?]+$|n\.?a\.?$|none\b|unspecified|unknown|unclear|not (?:stated|given|specified|reported|printed))", re.I)
+
+
 def nd_to_limit(marker: str, lod_rec: dict | None, unit: str | None) -> tuple[str, str | None]:
     """'ND' -> '<0.3' using the paper's limit table (same unit only). Returns (value, note).
     The marker is kept, with a note, when the paper prints no usable limit for that compound."""
     if lod_rec is None:
-        return "ND", "no limit printed for this compound and matrix"
+        return marker, "no limit printed for this compound and matrix"
     if lod_rec.get("Units") != unit:
-        return "ND", f"limit is in {lod_rec.get('Units')} but the sample is in {unit}"
+        return marker, f"limit is in {lod_rec.get('Units')} but the sample is in {unit}"
     lod, loq = lod_rec.get("LOD_Limit of Detection"), lod_rec.get("LOQ_Limit of Quantification")
     want_loq = bool(_LOQ_MARK.search(marker))
-    for i, lim in enumerate((loq, lod) if want_loq else (lod, loq)):
+    # "<LOQ" may lie anywhere between LOD and LOQ, so "<LOD" would understate it: only the LOQ will do.
+    # "ND" with only an LOQ printed is still safely below the LOQ.
+    for i, lim in enumerate((loq,) if want_loq else (lod, loq)):
         try:
             lim = float(lim)
         except (TypeError, ValueError):
             continue
-        note = None if i == 0 else f"written with the {'LOD' if want_loq else 'LOQ'} (no {'LOQ' if want_loq else 'LOD'} printed)"
+        note = None if i == 0 else "written with the LOQ (no LOD printed)"
         return f"<{_fmt(lim)}", note
-    return "ND", "limit table has no value for this compound"
+    return marker, "limit table has no usable value for this compound"
 
 
 def _iso_part(v):
@@ -225,8 +230,26 @@ _MONTHS = {m: i for i, m in enumerate(
     ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
 
 
-def parse_date(raw: str | None) -> dict:
-    """-> {'year','month','date'} with date as M/D/YYYY when a full date exists."""
+_SLASH_DATE = re.compile(r"(\d{1,2})[./](\d{1,2})[./]((?:19|20)\d{2})(?:\s+\d{1,2}:\d{2})?")
+
+
+def date_order(raws) -> str | None:
+    """'dmy' or 'mdy' when the paper's own dates settle it (one part above 12), None when they do not or disagree."""
+    votes = set()
+    for raw in raws:
+        m = _SLASH_DATE.fullmatch(str(raw or "").strip())
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            if a > 12 >= b:
+                votes.add("dmy")
+            elif b > 12 >= a:
+                votes.add("mdy")
+    return votes.pop() if len(votes) == 1 else None
+
+
+def parse_date(raw: str | None, order: str | None = None) -> dict:
+    """-> {'year','month','date'} with date as M/D/YYYY when a full date exists.
+    order: the paper's day/month order from date_order(), used for dates that read both ways."""
     out = {"year": None, "month": None, "date": None, "time": None}
     if not raw:
         return out
@@ -239,11 +262,13 @@ def parse_date(raw: str | None) -> dict:
         return {"year": y, "month": mo, "date": f"{mo}/{d}/{y}", "time": out["time"]}
     # a/b/YYYY: protocol section 8 says check MM/DD vs DD/MM. A part above 12 settles it; otherwise
     # MM/DD is assumed and the row is flagged so the reader checks it against the text.
-    m = re.fullmatch(r"(\d{1,2})[./](\d{1,2})[./]((?:19|20)\d{2})(?:\s+\d{1,2}:\d{2})?", s)
+    m = _SLASH_DATE.fullmatch(s)
     if m:
         a, b, y = map(int, m.groups())
         if a > 12 and b <= 12:
             a, b, note = b, a, f"date '{s}' read as DD/MM/YYYY (first part > 12)"
+        elif a <= 12 and b <= 12 and order:
+            a, b, note = (b, a, None) if order == "dmy" else (a, b, None)
         elif a <= 12 and b <= 12 and a != b:
             note = f"date '{s}' read as MM/DD/YYYY; could be DD/MM, check the text"
         else:
@@ -368,6 +393,11 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
     period = parse_date(paper.get("sampling_period_text"))
     china = bool(re.search(r"\bchina\b|\bPRC\b", str(paper.get("country") or ""), re.I))
 
+    order = date_order(s.get("sample_date") for s in extraction.get("sites", []))
+    if order == "dmy":   # one note per paper; the dates agree with each other
+        issues.append({"level": "review", "sample": "*", "source": None,
+                       "issue": "DATE_FORMAT: dates read as DD/MM/YYYY (at least one has a first part above 12)"})
+
     sites: dict[tuple, dict] = {}
     by_name: dict[str, list[dict]] = defaultdict(list)
     for s in extraction.get("sites", []):
@@ -379,8 +409,8 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
         if lat is None or lon is None:
             issues.append({"level": "warn", "sample": s["sample_name"], "issue": "site has no coordinates",
                            "source": s.get("source")})
-        d = parse_date(s.get("sample_date")) if s.get("sample_date") else period
-        if d.get("note"):
+        d = parse_date(s.get("sample_date"), order) if s.get("sample_date") else period
+        if d.get("note") and order is None:
             issues.append({"level": "review", "sample": s["sample_name"], "issue": f"DATE_FORMAT: {d['note']}",
                            "source": s.get("source")})
         rec = dict(name=s["sample_name"], type=norm_sample_type(s.get("sample_type")), lat=lat, lon=lon,
@@ -573,11 +603,16 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
     lods: dict[tuple, dict] = {}
     sample_units = {r["Units"] for r in out_rows if r.get("Units")}
     limit_unit_assumed: set[str] = set()
+    limit_unit_unknown: dict[str, set] = defaultdict(set)
     for l in extraction.get("lods", []) or []:
         comp = schema.canonical_compound(l.get("compound", ""))
         if comp is None:
             continue
         unit, factor = norm_unit(l.get("unit"))
+        stated = str(l.get("unit") or "").strip()
+        if unit is None and stated and not _NO_UNIT.match(stated):   # a unit we cannot convert ("pg", "µg F/L"): never guess
+            limit_unit_unknown[stated].add(comp)
+            continue
         if unit is None and len(sample_units) == 1:   # table without its own unit: use the paper's one unit
             unit, factor = next(iter(sample_units)), 1.0
             limit_unit_assumed.add(str(l.get("compound")))
@@ -597,6 +632,10 @@ def to_rows(extraction: dict, schema: LabSchema, article: str) -> dict:
                 v, err = norm_value(str(l[key]), factor)
                 if not err and v is not None:
                     rec[col] = v
+    for stated, comps in sorted(limit_unit_unknown.items()):
+        issues.append({"level": "warn", "sample": "*", "source": None,
+                       "issue": f"LIMIT_UNIT_UNKNOWN: limits for {', '.join(sorted(comps))} are in '{stated}', "
+                                "which cannot be converted; not used"})
     if limit_unit_assumed:
         issues.append({"level": "review", "sample": "*", "source": None,
                        "issue": f"LIMIT_UNIT_ASSUMED: limits table gives no unit; read in {next(iter(sample_units))}, "

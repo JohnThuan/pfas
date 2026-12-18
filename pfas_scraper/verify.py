@@ -19,6 +19,8 @@ import csv
 import io
 import re
 
+from functools import lru_cache
+
 from .ingest import Chunk
 
 _SRC_KIND = re.compile(r"\b(main|SI)\b", re.I)
@@ -41,23 +43,27 @@ def _core_number(raw) -> str | None:
     return m.group(0) if m else None
 
 
-def _patterns(num: str) -> list[re.Pattern]:
-    """'0.38' should match '0.38', '0.380', '0,38' and '.38', but not '10.38' or '0.385'."""
-    forms = {num}
+@lru_cache(maxsize=65536)
+def _forms(num: str) -> tuple[str, ...]:
+    """Spellings of a printed number to look for: '0.38' also as '0,38' and '.38'."""
+    forms = [num]
     if "." in num:
-        forms.add(num.replace(".", ","))
+        forms.append(num.replace(".", ","))
         if num.startswith("0."):
-            forms.add(num[1:])
+            forms.append(num[1:])
     elif "," in num:
-        forms.add(num.replace(",", "."))
-    pats = []
-    for f in forms:
-        tail = r"0*(?![\d])" if re.search(r"[.,]", f) else r"(?![\d.,]\d)"
-        # '36.82' may follow a list comma ('-1.27,36.82'); a bare '234' must not
-        # match inside '1,234'
-        head = r"(?<![\d.])" if "." in f else r"(?<![\d.,])"
-        pats.append(re.compile(head + re.escape(f) + tail))
-    return pats
+        forms.append(num.replace(",", "."))
+    return tuple(dict.fromkeys(forms))
+
+
+@lru_cache(maxsize=65536)
+def _pattern(f: str) -> re.Pattern:
+    """'0.38' should match '0.38', '0.380', '0,38' and '.38', but not '10.38' or '0.385'."""
+    tail = r"0*(?![\d])" if re.search(r"[.,]", f) else r"(?![\d.,]\d)"
+    # '36.82' may follow a list comma ('-1.27,36.82'); a bare '234' must not
+    # match inside '1,234'
+    head = r"(?<![\d.])" if "." in f else r"(?<![\d.,])"
+    return re.compile(head + re.escape(f) + tail)
 
 
 def _cited_chunks(source: str | None, chunks: list[Chunk]) -> list[Chunk]:
@@ -86,10 +92,17 @@ def _cited_chunks(source: str | None, chunks: list[Chunk]) -> list[Chunk]:
 class Grounder:
     def __init__(self, chunks: list[Chunk]):
         self.chunks = [Chunk(c.source, c.page, _norm_text(c.text)) for c in chunks]
+        self._hits: dict[tuple[str, int], bool] = {}   # (number, chunk) -> found; the same numbers recur a lot
 
     def _find(self, num: str, chunks: list[Chunk]) -> bool:
-        pats = _patterns(num)
-        return any(p.search(c.text) for c in chunks for p in pats)
+        return any(self._in_chunk(num, c) for c in chunks)
+
+    def _in_chunk(self, num: str, c: Chunk) -> bool:
+        k = (num, id(c))
+        if k not in self._hits:
+            # plain substring test first: most chunks fail it, and it is far cheaper than a regex
+            self._hits[k] = any(f in c.text and _pattern(f).search(c.text) is not None for f in _forms(num))
+        return self._hits[k]
 
     def value(self, raw, source: str | None) -> str:
         num = _core_number(raw)

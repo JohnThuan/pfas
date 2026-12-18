@@ -5,7 +5,7 @@
 #   scraper output : <paper>_PFASDATA.csv from pfas_scraper (non-detects already written as "<limit")
 #   result         : a NEW workbook "<name>_updated.xlsx" next to the scraper output + a change log CSV
 #
-# Rows are matched on site name + sample date (replicates in order). A cell changes only where the scraper
+# Rows are matched on site name + sample date + matrix (water, solid, biota) and unit, replicates in order. A cell changes only where the scraper
 # has a value; where the scraper is blank, your value stays. Review the change log before using the file.
 
 library(readxl)
@@ -30,6 +30,14 @@ parse_sample_date <- function(x) {
   out[mdy] <- as.Date(sub(" .*", "", x[mdy]), format = "%m/%d/%Y")
   out
 }
+# Water and sediment from one site and day are different samples. Broad classes, so that "Waste Water Effluent"
+# still matches an older "Waste Water (Unsepecified)" and a bay called Surface Water still matches Ocean_Marine_or_Sea.
+matrix_class <- function(x) case_when(
+  grepl("sediment|soil", x, ignore.case = TRUE) ~ "solid",
+  grepl("fish|tissue|biota", x, ignore.case = TRUE) ~ "biota",
+  grepl("^other$", trimws(x), ignore.case = TRUE) ~ "other",
+  TRUE ~ "water")
+normalize_unit <- function(x) ifelse(is.na(x) | trimws(x) == "", NA, tolower(gsub("\\s+", " ", trimws(x))))
 is_blank <- function(x) is.na(x) | trimws(x) == ""
 same_value <- function(a, b) {   # "1.1" and "1.1000000000000001" (Excel's stored double) are the same number
   na <- suppressWarnings(as.numeric(a)); nb <- suppressWarnings(as.numeric(b))
@@ -61,18 +69,24 @@ compound_cols <- setdiff(intersect(names(gold), names(scraper)), c(meta_cols, "W
 gold_keys <- gold |>
   mutate(gold_row = row_number(),
          site_key = normalize_site_name(`Sample Name`),
-         date_key = parse_sample_date(.data[[date_col]])) |>
-  group_by(site_key, date_key) |> mutate(replicate = row_number()) |> ungroup() |>
-  select(gold_row, site_key, date_key, replicate)
+         date_key = parse_sample_date(.data[[date_col]]),
+         matrix_key = matrix_class(`Sample Type`)) |>
+  group_by(site_key, date_key, matrix_key) |> mutate(replicate = row_number()) |> ungroup() |>
+  select(gold_row, site_key, date_key, matrix_key, replicate, gold_unit = Units)
 
 scraper_keys <- scraper |>
   mutate(scraper_row = row_number(),
          site_key = normalize_site_name(strip_date_suffix(`Sample Name`)),
-         date_key = parse_sample_date(.data[[date_col]])) |>
-  group_by(site_key, date_key) |> mutate(replicate = row_number()) |> ungroup() |>
-  select(scraper_row, site_key, date_key, replicate)
+         date_key = parse_sample_date(.data[[date_col]]),
+         matrix_key = matrix_class(`Sample Type`)) |>
+  group_by(site_key, date_key, matrix_key) |> mutate(replicate = row_number()) |> ungroup() |>
+  select(scraper_row, site_key, date_key, matrix_key, replicate, scraper_unit = Units)
 
-row_pairs <- inner_join(gold_keys, scraper_keys, by = c("site_key", "date_key", "replicate"))
+row_pairs <- inner_join(gold_keys, scraper_keys, by = c("site_key", "date_key", "matrix_key", "replicate"))
+unit_differs <- coalesce(normalize_unit(row_pairs$gold_unit) != normalize_unit(row_pairs$scraper_unit), FALSE)
+if (any(unit_differs)) cat("NOT updated, units differ:", sum(unit_differs), "row(s), e.g.",
+                           gold$`Sample Name`[row_pairs$gold_row[which(unit_differs)[1]]], "\n")
+row_pairs <- row_pairs[!unit_differs, ]
 
 # ---- decide each cell ----
 cell_changes <- bind_rows(lapply(compound_cols, function(compound) {
